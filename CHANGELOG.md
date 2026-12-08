@@ -1,0 +1,20 @@
+# Changelog
+
+## Unreleased
+
+## 0.1.0-beta.1
+
+The first public beta of Qorral: install, set up QEMU automatically, and run virtual machines from the GUI or CLI.
+
+- **Windows installer and automatic PATH setup:** per-user NSIS setup (`qorral-0.1.0-beta.1-windows-x64-setup.exe`, no administrator rights required) installs `qorral.exe` and `qorral-gui.exe`, adds `qorral` to your user `PATH` automatically, creates a Start menu shortcut, and cleans up everything cleanly on uninstall. Portable `.zip` (Windows) and `.tar.gz` (macOS arm64/x64, Linux x64/arm64) archives are also included.
+- **Automatic dependency installation:** on Windows, the installer (and `qorral setup` / the in-app **Install QEMU** banner) automatically downloads and SHA-256 verifies Qorral's prebuilt QEMU runtime (`qemu-system-x86_64`, `qemu-img`, virgl/Venus GPU acceleration, ANGLE EGL, `qorral_fs.dll`, and UEFI firmware) into `%LOCALAPPDATA%\Qorral\qemu`. Hardware acceleration (`WHPX` / `KVM` / `HVF`) is detected automatically, with a one-click prompt to enable Windows Hypervisor Platform when it is off.
+- **Built-in auto-updater:** installed Windows copies check GitHub Releases once a day on a background worker (beta builds follow the beta channel; stable builds follow stable), verify every download against `SHA256SUMS.txt`, and update in place with `Ctrl+Shift+U`, the top-bar update pill, or `qorral update install`.
+- **Stage, dock, and intent bar UI:** Windows 11 custom title row with Snap Layouts, live guest screen thumbnails, stage glow, details drawer with exact QEMU commands, and natural-language intent bar (`fedora 16gb vulkan`, `start arch`, `check for updates`, `install qemu`).
+- **Low-latency embedded guest console:** zero-copy Vulkan scanout compositing on Windows (under 1.5 ms median display latency), pop-out console windows, mouse capture (`Ctrl+Alt+G`), guest audio, and automatic CPU shared-memory fallback in Remote Desktop sessions.
+- **Full CLI with `--json` output:** `list`, `info`, `create`, `adopt`, `start`, `stop`, `screenshot`, `keys`, `latency`, `exec`, `delete`, `share`, `base`, `sandbox`, `host`, `setup`, `update`, and `presets`.
+- **Disposable sandboxes and host folder sharing:** freeze any stopped machine into a read-only base (`qorral base freeze`), launch disposable copy-on-write sandboxes deleted on exit (`qorral sandbox run`), and share host folders over `virtio-fs` (`qorral share add`).
+
+**Known limits:**
+- The Windows installer is not Authenticode-signed yet, so Windows SmartScreen warns on first run.
+- The macOS archives are unsigned, so Gatekeeper prompts on first run.
+- Self-update runs automatically on installed Windows copies; macOS and Linux report new versions and link to GitHub Releases.

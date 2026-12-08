@@ -39,6 +39,14 @@ pub enum UserEvent {
     Activate,
     /// News from the open console.
     Console(crate::console::ConsoleEvent),
+    /// Progress text while downloading/installing QEMU runtime.
+    RuntimeStatus(Option<String>),
+    /// A newer Qorral release is available.
+    UpdateFound(qorral_update::Candidate),
+    /// Update download/verification in progress.
+    UpdateBusy(bool),
+    /// Verified setup launched with `/S /UPDATE`; close so it can replace us.
+    UpdateRestart,
 }
 
 type Proxy = Arc<Mutex<EventLoopProxy<UserEvent>>>;
@@ -97,6 +105,12 @@ struct App {
     popouts: Vec<PopOut>,
     /// Machines whose console should move into its own window (needs the event loop).
     popout_requests: Vec<String>,
+    /// True while a QEMU runtime install worker is active.
+    runtime_installing: bool,
+    /// Latest update candidate offered by GitHub Releases.
+    update_candidate: Option<qorral_update::Candidate>,
+    /// True once the post-first-frame background update check has been scheduled.
+    update_checked: bool,
 }
 
 /// The pointer over a console: over the guest, captured, the guest's own pointer.
@@ -321,6 +335,9 @@ pub fn run(args: &GuiArgs, t0: Instant) -> i32 {
         #[cfg(windows)]
         popouts: Vec::new(),
         popout_requests: Vec::new(),
+        runtime_installing: false,
+        update_candidate: None,
+        update_checked: false,
     };
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("qorral: event loop failed: {e}");
@@ -329,19 +346,28 @@ pub fn run(args: &GuiArgs, t0: Instant) -> i32 {
     app.exit_code
 }
 
+fn probe_host(qemu: &Arc<Mutex<Option<QemuInstall>>>) -> HostInfo {
+    let q = QemuInstall::find();
+    let accel = qorral_core::host::check_accel();
+    let host = HostInfo {
+        accel: accel.name,
+        accel_ready: accel.available,
+        accel_detail: accel.detail,
+        qemu_version: q.as_ref().and_then(|q| q.version()),
+        qemu_found: q.is_some(),
+        checked: true,
+    };
+    if let Ok(mut g) = qemu.lock() {
+        *g = q;
+    }
+    host
+}
+
 /// Finds QEMU once, then keeps the machine list and the live screens fresh.
 /// Only changes are sent: an idle library costs no repaints.
 fn start_watcher(proxy: Proxy, root: std::path::PathBuf, qemu: Arc<Mutex<Option<QemuInstall>>>, t0: Instant) {
     std::thread::spawn(move || {
-        let q = QemuInstall::find();
-        let host = HostInfo {
-            accel: qorral_core::qemu::host_accel(),
-            qemu_version: q.as_ref().and_then(|q| q.version()),
-            qemu_found: q.is_some(),
-        };
-        if let Ok(mut g) = qemu.lock() {
-            *g = q.clone();
-        }
+        let host = probe_host(&qemu);
         send(&proxy, UserEvent::Host(host));
         let lib = Library::new(&root);
         let mut last_sig = String::new();
@@ -350,6 +376,7 @@ fn start_watcher(proxy: Proxy, root: std::path::PathBuf, qemu: Arc<Mutex<Option<
         loop {
             let remote = platform::is_remote_session();
             if tick.is_multiple_of(2) {
+                let q = qemu.lock().ok().and_then(|g| g.clone());
                 let views = model::views(&lib, q.as_ref());
                 let sig: String = views.iter().map(|v| format!("{}:{:?}:{};", v.id, v.state, v.name)).collect();
                 if sig != last_sig {
@@ -423,9 +450,7 @@ impl App {
                     let lib = Library::new(&root);
                     let q = qemu.lock().ok().and_then(|g| g.clone());
                     let r = match (q, lib.list().into_iter().find(|e| e.id == id)) {
-                        (None, _) => {
-                            Err("QEMU not found: set QORRAL_QEMU to the folder with qemu-system-x86_64".into())
-                        }
+                        (None, _) => Err("QEMU not found: click Install QEMU above or run `qorral setup`".into()),
                         (_, None) => Err(format!("{id} no longer exists")),
                         (Some(q), Some(e)) => {
                             let display = if window { Display::Window } else { Display::Headless };
@@ -491,7 +516,7 @@ impl App {
                     let lib = Library::new(&root);
                     let q = qemu.lock().ok().and_then(|g| g.clone());
                     let Some(q) = q else {
-                        toast(&p, "QEMU not found: set QORRAL_QEMU to the folder with qemu-system-x86_64".into());
+                        toast(&p, "QEMU not found: click Install QEMU above or run `qorral setup`".into());
                         return;
                     };
                     let name = draft.name.clone().unwrap_or_else(|| model::default_name(preset, Some(&iso)));
@@ -518,6 +543,69 @@ impl App {
                     }
                 });
             }
+            Action::InstallQemu => {
+                if self.runtime_installing {
+                    return;
+                }
+                self.runtime_installing = true;
+                send(&p, UserEvent::RuntimeStatus(Some("Checking QEMU runtime release…".into())));
+                std::thread::spawn(move || {
+                    let p_prog = p.clone();
+                    let res = crate::update::install_qemu(move |status| {
+                        send(&p_prog, UserEvent::RuntimeStatus(Some(status)));
+                    });
+                    send(&p, UserEvent::RuntimeStatus(None));
+                    match res {
+                        Ok(msg) => {
+                            let host = probe_host(&qemu);
+                            send(&p, UserEvent::Host(host));
+                            let lib = Library::new(&root);
+                            let q = qemu.lock().ok().and_then(|g| g.clone());
+                            send(&p, UserEvent::Views(model::views(&lib, q.as_ref())));
+                            toast(&p, msg);
+                        }
+                        Err(err) => toast(&p, err),
+                    }
+                });
+            }
+            Action::EnableAccel => {
+                std::thread::spawn(move || match crate::update::prompt_enable_whpx() {
+                    Ok(()) => toast(&p, "Approve the Windows prompt to enable WHPX, then restart your PC.".into()),
+                    Err(err) => toast(&p, err),
+                });
+            }
+            Action::CheckUpdate => {
+                let settings = qorral_core::settings::Settings::load();
+                let policy = crate::update::Policy {
+                    enabled: settings.update_check,
+                    channel: settings.update_channel,
+                    force: true,
+                    allow_debug: false,
+                };
+                crate::update::spawn_check(policy, move |r| match r {
+                    Ok(crate::update::Outcome::Found(c)) => send(&p, UserEvent::UpdateFound(c)),
+                    Ok(crate::update::Outcome::UpToDate) => {
+                        toast(&p, format!("Qorral {} is up to date.", env!("CARGO_PKG_VERSION")));
+                    }
+                    Ok(crate::update::Outcome::Off(why)) => toast(&p, why),
+                    Ok(crate::update::Outcome::Skipped) => {}
+                    Err(e) => toast(&p, format!("Update check failed: {e}")),
+                });
+            }
+            Action::InstallUpdate => {
+                let Some(cand) = self.update_candidate.clone() else {
+                    self.handle(Action::CheckUpdate);
+                    return;
+                };
+                send(&p, UserEvent::UpdateBusy(true));
+                crate::update::spawn_install(cand, move |r| {
+                    send(&p, UserEvent::UpdateBusy(false));
+                    match r {
+                        Ok(()) => send(&p, UserEvent::UpdateRestart),
+                        Err(e) => toast(&p, e),
+                    }
+                });
+            }
         }
     }
 
@@ -529,7 +617,22 @@ impl App {
         match ev {
             UserEvent::Host(h) => {
                 ui.host = h;
-                ui.invalidate();
+                ui.relayout();
+            }
+            UserEvent::RuntimeStatus(s) => {
+                if s.is_none() {
+                    self.runtime_installing = false;
+                }
+                ui.set_runtime_status(s);
+            }
+            UserEvent::UpdateFound(c) => {
+                let ver = c.version.to_string();
+                self.update_candidate = Some(c);
+                ui.set_update_available(Some(ver));
+            }
+            UserEvent::UpdateBusy(b) => ui.set_update_busy(b),
+            UserEvent::UpdateRestart => {
+                self.closing = true;
             }
             UserEvent::Views(v) => {
                 ui.now = supervisor::now();
@@ -848,6 +951,27 @@ impl App {
         self.render();
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
+            // Set window icon after the first frame so icon rasterisation never sits on the startup path.
+            if let Ok(icon) = winit::window::Icon::from_rgba(crate::icon::render_rgba(64), 64, 64) {
+                g.window.set_window_icon(Some(icon));
+            }
+        }
+        // Daily background update check after the first frame (never in smoke/debug runs).
+        if !self.smoke && !self.update_checked {
+            self.update_checked = true;
+            let p = self.proxy.clone();
+            let settings = qorral_core::settings::Settings::load();
+            let policy = crate::update::Policy {
+                enabled: settings.update_check,
+                channel: settings.update_channel,
+                force: false,
+                allow_debug: false,
+            };
+            crate::update::spawn_check(policy, move |r| {
+                if let Ok(crate::update::Outcome::Found(c)) = r {
+                    send(&p, UserEvent::UpdateFound(c));
+                }
+            });
         }
     }
 
@@ -1315,6 +1439,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let ctrl = self.mods.control_key() || self.mods.super_key();
+                let shift = self.mods.shift_key();
+                if ctrl && shift && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("u")) {
+                    self.handle(Action::InstallUpdate);
+                    self.after_input();
+                    return;
+                }
                 if let Some(ui) = &mut self.ui {
                     match &event.logical_key {
                         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("k") => ui.key_focus_search(),

@@ -12,6 +12,7 @@ pub mod process;
 pub mod qemu;
 pub mod qmp;
 pub mod sandbox;
+pub mod settings;
 pub mod supervisor;
 pub mod vm;
 

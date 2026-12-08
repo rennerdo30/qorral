@@ -1,4 +1,4 @@
-# cargo-deny configuration. ffwd ships only permissively licensed
+# cargo-deny configuration. Qorral ships only permissively licensed
 # dependencies; CI enforces this list (AGENTS.md).
 # For "A OR B" expressions one allowed side is enough.
 

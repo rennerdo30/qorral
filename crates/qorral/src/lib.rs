@@ -5,6 +5,7 @@ pub mod cli;
 pub mod console;
 #[cfg(windows)]
 pub mod frame;
+pub mod icon;
 pub mod intent;
 pub mod model;
 pub mod platform;
@@ -12,6 +13,7 @@ pub mod single;
 pub mod snapshot;
 pub mod theme;
 pub mod ui;
+pub mod update;
 pub mod window;
 
 use std::sync::{Mutex, OnceLock};
@@ -62,6 +64,12 @@ pub struct GuiArgs {
     pub open: Option<String>,
     /// Open this machine's console (id or name) in its own window as soon as it runs.
     pub popout: Option<String>,
+    /// Render the Qorral mark at `<size>` px into `<path>` and exit (for `.ico` generation).
+    pub icon_png: Option<(std::path::PathBuf, u32)>,
+    /// Snapshot with missing QEMU / WHPX banner preview.
+    pub no_qemu: bool,
+    /// Snapshot with an update-available pill preview.
+    pub update_badge: Option<String>,
 }
 
 pub fn parse_gui_args(args: impl Iterator<Item = String>) -> Result<GuiArgs, String> {
@@ -87,6 +95,13 @@ pub fn parse_gui_args(args: impl Iterator<Item = String>) -> Result<GuiArgs, Str
             "--console" => a.console = true,
             "--open" => a.open = Some(val("--open")?),
             "--popout" => a.popout = Some(val("--popout")?),
+            "--no-qemu" => a.no_qemu = true,
+            "--update-badge" => a.update_badge = Some(val("--update-badge")?),
+            "--icon-png" => {
+                let path = std::path::PathBuf::from(val("--icon-png")?);
+                let sz: u32 = val("--icon-png size")?.parse().map_err(|_| "bad icon size")?;
+                a.icon_png = Some((path, sz));
+            }
             "--hover" => {
                 let v = val("--hover")?;
                 let (x, y) = v.split_once(',').ok_or("--hover is X,Y")?;
@@ -108,8 +123,17 @@ pub fn parse_gui_args(args: impl Iterator<Item = String>) -> Result<GuiArgs, Str
     Ok(a)
 }
 
-/// Runs the GUI: offscreen snapshot or window.
+/// Runs the GUI: icon export, offscreen snapshot or window.
 pub fn run_gui(args: GuiArgs) -> i32 {
+    if let Some((path, size)) = &args.icon_png {
+        return match icon::write_icon_png(path, *size) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("qorral: cannot write icon {}: {e}", path.display());
+                1
+            }
+        };
+    }
     let t0 = Instant::now();
     let code = if args.snapshot.is_some() { snapshot::run(&args, t0) } else { window::run(&args, t0) };
     flush_trace();

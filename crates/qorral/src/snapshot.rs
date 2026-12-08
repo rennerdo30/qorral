@@ -21,19 +21,32 @@ pub fn run(args: &GuiArgs, t0: Instant) -> i32 {
     ui.remote = args.remote;
     ui.now = qorral_core::supervisor::now();
     if args.demo {
-        ui.host =
-            HostInfo { accel: qorral_core::qemu::host_accel(), qemu_version: Some("11.1.90".into()), qemu_found: true };
-        ui.set_vms(demo(ui.now));
-    } else {
-        let q = QemuInstall::find();
         ui.host = HostInfo {
             accel: qorral_core::qemu::host_accel(),
+            accel_ready: true,
+            accel_detail: String::new(),
+            qemu_version: Some("11.1.90".into()),
+            qemu_found: !args.no_qemu,
+            checked: true,
+        };
+        ui.set_vms(demo(ui.now));
+    } else {
+        let q = if args.no_qemu { None } else { QemuInstall::find() };
+        let accel = qorral_core::host::check_accel();
+        ui.host = HostInfo {
+            accel: accel.name,
+            accel_ready: accel.available,
+            accel_detail: accel.detail,
             qemu_version: q.as_ref().and_then(|q| q.version()),
             qemu_found: q.is_some(),
+            checked: true,
         };
         if !args.empty {
             ui.set_vms(model::views(&Library::new(Library::default_root()), q.as_ref()));
         }
+    }
+    if let Some(ver) = &args.update_badge {
+        ui.set_update_available(Some(ver.clone()));
     }
     if let Some(id) = &args.select {
         ui.select_id(id);

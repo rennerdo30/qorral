@@ -63,7 +63,11 @@ usage: qorral [command] [options]      (no command: open the app)
   sandbox list                          running sandboxes (cleans up leftovers first)
   sandbox stop <id> [--force]           end a sandbox (it is deleted)
   sandbox keep <id>                     keep a sandbox as a normal machine when it ends
-  host                                  the QEMU build and accelerator in use
+  host                                  the QEMU build, accelerator and PATH status
+  setup [--check] [--runtime-only] [--enable-accel] [--add-path|--remove-path] [--quiet]
+                                        check and auto-install QEMU runtime and dependencies
+  update [check|install|channel <auto|stable|beta>|on|off]
+                                        check for or install Qorral updates
   presets                               systems with tuned defaults
 
 options: --json (machine-readable output), --home DIR (library location)
@@ -111,7 +115,20 @@ const VALUED: &[&str] = &[
 ];
 
 /// Options without a value.
-const SWITCHES: &[&str] = &["--bios", "--force", "--nvme", "--readonly", "--window", "--yes"];
+const SWITCHES: &[&str] = &[
+    "--bios",
+    "--force",
+    "--nvme",
+    "--readonly",
+    "--window",
+    "--yes",
+    "--check",
+    "--runtime-only",
+    "--enable-accel",
+    "--add-path",
+    "--remove-path",
+    "--quiet",
+];
 
 fn parse(args: Vec<String>) -> Result<Opts, String> {
     let mut o = Opts { json: false, rest: Vec::new(), flags: Vec::new(), tail: Vec::new() };
@@ -164,6 +181,8 @@ enum Fail {
     Timeout(String),
     /// A guest command ran and exited with this non-zero code.
     Guest(i64),
+    /// Already printed JSON/output; exit with code 1.
+    Reported,
 }
 
 /// `8`, `8G`, `8GB` → 8192 MiB; `512M` → 512 MiB.
@@ -233,6 +252,9 @@ pub fn run(args: Vec<String>) -> i32 {
         "exec" => exec(&lib, &o),
         "delete" | "rm" => delete(&lib, &o),
         "host" => host(&lib, &o),
+        "setup" => setup_cmd(&o),
+        "update" => update_cmd(&o),
+        "_path" => path_cmd(&o),
         "presets" => presets(&o),
         "_watchdog" => watchdog(&lib, &o),
         "base" => base_cmd(&lib, &o),
@@ -262,6 +284,7 @@ pub fn run(args: Vec<String>) -> i32 {
             }
             1
         }
+        Err(Fail::Reported) => 1,
     }
 }
 
@@ -322,7 +345,7 @@ fn find_named(lib: &Library, want: &str) -> Result<VmEntry, Fail> {
 
 fn qemu() -> Result<QemuInstall, Fail> {
     QemuInstall::find().ok_or_else(|| {
-        Fail::Failed("QEMU not found: set QORRAL_QEMU to the folder with qemu-system-x86_64, or put it on PATH".into())
+        Fail::Failed("QEMU not found: run `qorral setup` to download it automatically, or set QORRAL_QEMU".into())
     })
 }
 
@@ -1141,36 +1164,325 @@ fn delete(lib: &Library, o: &Opts) -> Result<(), Fail> {
 }
 
 fn host(lib: &Library, o: &Opts) -> Result<(), Fail> {
-    let q = QemuInstall::find();
+    let found = QemuInstall::find_with_source();
+    let accel = qorral_core::host::check_accel();
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let on_path = exe_dir.as_deref().is_some_and(qorral_core::host::user_path_contains);
+    let runtime_tag = qorral_update::installed_runtime_tag(&QemuInstall::managed_dir());
     let v = json!({
-        "accel": qorral_core::qemu::host_accel(),
-        "qemu": q.as_ref().map(|q| json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "accel": accel.name,
+        "accel_ready": accel.available,
+        "accel_detail": accel.detail,
+        "accel_fix": accel.fix_hint,
+        "on_path": on_path,
+        "installed": crate::update::installed(),
+        "qemu": found.as_ref().map(|(q, src)| json!({
             "dir": q.dir,
+            "source": src.label(),
             "version": q.version(),
+            "runtime_tag": runtime_tag,
             "displays": q.displays(),
             "uefi": q.firmware_code().is_some(),
+            "egl": q.has_egl(),
+            "fs_server": q.has_fs_server(),
         })),
         "library": lib.root,
     });
     if o.json {
         print_json(v);
     } else {
-        println!("accelerator  {}", qorral_core::qemu::host_accel());
-        match &q {
-            Some(q) => {
+        println!("qorral       {}", env!("CARGO_PKG_VERSION"));
+        println!("accelerator  {} ({})", accel.name, if accel.available { "ready" } else { accel.detail.as_str() });
+        if let Some(fix) = &accel.fix_hint {
+            println!("  fix        {fix}");
+        }
+        match &found {
+            Some((q, src)) => {
                 println!(
-                    "qemu         {} ({})",
+                    "qemu         {} [{}] ({})",
                     q.version().unwrap_or_else(|| "unknown version".into()),
+                    src.label(),
                     q.dir.display()
                 );
                 println!("displays     {}", q.displays().join(", "));
                 println!("uefi         {}", if q.firmware_code().is_some() { "yes" } else { "no firmware found" });
             }
-            None => println!("qemu         not found (set QORRAL_QEMU)"),
+            None => println!("qemu         not found (run `qorral setup` to install automatically)"),
         }
+        println!("cli on PATH  {}", if on_path { "yes" } else { "no (run `qorral setup --add-path`)" });
         println!("library      {}", lib.root.display());
     }
     Ok(())
+}
+
+fn setup_cmd(o: &Opts) -> Result<(), Fail> {
+    let check_only = o.flag("--check");
+    let runtime_only = o.flag("--runtime-only");
+    let enable_accel = o.flag("--enable-accel");
+    let add_path = o.flag("--add-path");
+    let remove_path = o.flag("--remove-path");
+    let quiet = o.flag("--quiet") || o.json;
+
+    if add_path && remove_path {
+        return Err(Fail::Usage("cannot pass both --add-path and --remove-path".into()));
+    }
+
+    let mut actions_taken: Vec<String> = Vec::new();
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+
+    // 1. Optional PATH management
+    #[cfg(windows)]
+    if !check_only
+        && !runtime_only
+        && let Some(dir) = &exe_dir
+    {
+        if remove_path {
+            let changed = qorral_core::host::remove_from_user_path(dir).map_err(Fail::Failed)?;
+            actions_taken.push(if changed {
+                format!("Removed {} from User PATH", dir.display())
+            } else {
+                format!("{} was not on User PATH", dir.display())
+            });
+        } else if add_path || (crate::update::installed() && !qorral_core::host::user_path_contains(dir)) {
+            let changed = qorral_core::host::add_to_user_path(dir).map_err(Fail::Failed)?;
+            if changed {
+                actions_taken.push(format!("Added {} to User PATH", dir.display()));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if (add_path || remove_path) && !check_only {
+        return Err(Fail::Failed(
+            "Automatic User PATH editing is only supported on Windows; add qorral's folder to your shell profile."
+                .into(),
+        ));
+    }
+
+    // 2. QEMU runtime auto-install when missing (or --force)
+    let have_qemu = QemuInstall::find().is_some();
+    if !check_only && (!have_qemu || o.flag("--force")) {
+        let mut last_msg = String::new();
+        let msg = crate::update::install_qemu(|status| {
+            if !quiet && status != last_msg {
+                println!("{status}");
+                last_msg = status;
+            }
+        })
+        .map_err(Fail::Failed)?;
+        actions_taken.push(msg);
+    }
+
+    // 3. Hardware acceleration check (and optional explicit elevation prompt on Windows)
+    let accel = qorral_core::host::check_accel();
+    if !check_only && !runtime_only && enable_accel && !accel.available {
+        crate::update::prompt_enable_whpx().map_err(Fail::Failed)?;
+        actions_taken
+            .push("Started Windows Hypervisor Platform setup (approve UAC and restart Windows when finished)".into());
+    }
+
+    let found = QemuInstall::find_with_source();
+    let on_path = exe_dir.as_deref().is_some_and(qorral_core::host::user_path_contains);
+    let ready = found.is_some() && accel.available;
+
+    if o.json {
+        let mut doc = json!({
+            "schema": 1,
+            "ok": !check_only || ready,
+            "ready": ready,
+            "qemu_found": found.is_some(),
+            "qemu_dir": found.as_ref().map(|(q, _)| &q.dir),
+            "qemu_source": found.as_ref().map(|(_, s)| s.label()),
+            "accel": accel.name,
+            "accel_ready": accel.available,
+            "accel_detail": accel.detail,
+            "accel_fix": accel.fix_hint,
+            "on_path": on_path,
+            "actions": actions_taken,
+        });
+        if check_only && !ready {
+            doc["error"] = json!({ "kind": "failed", "message": "missing required dependencies (run `qorral setup`)" });
+        }
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        if check_only && !ready {
+            return Err(Fail::Reported);
+        }
+    } else if !quiet {
+        for a in &actions_taken {
+            println!("{a}");
+        }
+        println!(
+            "QEMU:        {}",
+            found.as_ref().map_or_else(
+                || "missing".into(),
+                |(q, s)| format!(
+                    "{} [{}] ({})",
+                    q.version().unwrap_or_else(|| "installed".into()),
+                    s.label(),
+                    q.dir.display()
+                )
+            )
+        );
+        println!("Accelerator: {} ({})", accel.name, if accel.available { "ready" } else { accel.detail.as_str() });
+        if let Some(fix) = &accel.fix_hint {
+            println!("  -> {fix}");
+        }
+        println!("CLI on PATH: {}", if on_path { "yes" } else { "no" });
+        if check_only && !ready {
+            return Err(Fail::Failed("missing required dependencies (run `qorral setup`)".into()));
+        }
+    } else if check_only && !ready {
+        return Err(Fail::Reported);
+    }
+    Ok(())
+}
+
+fn update_cmd(o: &Opts) -> Result<(), Fail> {
+    let sub = o.rest.first().map(String::as_str).unwrap_or("check");
+    let mut settings = qorral_core::settings::Settings::load();
+    let current = qorral_update::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| Fail::Failed(e.to_string()))?;
+
+    match sub {
+        "status" => {
+            let channel = qorral_update::Channel::from_setting(settings.update_channel.as_deref(), &current);
+            if o.json {
+                print_json(json!({
+                    "version": current.to_string(),
+                    "auto_check": settings.update_check,
+                    "channel": channel.id(),
+                    "channel_setting": settings.update_channel.as_deref().unwrap_or("auto"),
+                    "installed": crate::update::installed(),
+                }));
+            } else {
+                println!("version      {current}");
+                println!("auto-update  {}", if settings.update_check { "on" } else { "off" });
+                println!("channel      {} ({})", channel.id(), settings.update_channel.as_deref().unwrap_or("auto"));
+                println!("self-update  {}", if crate::update::installed() { "yes" } else { "no (portable/dev build)" });
+            }
+            Ok(())
+        }
+        "on" | "off" => {
+            settings.update_check = sub == "on";
+            settings.save().map_err(Fail::Failed)?;
+            if o.json {
+                print_json(json!({ "auto_check": settings.update_check }));
+            } else {
+                println!("Automatic update checks are now {}", if settings.update_check { "on" } else { "off" });
+            }
+            Ok(())
+        }
+        "channel" => {
+            let Some(val) = o.rest.get(1).map(String::as_str) else {
+                let ch = qorral_update::Channel::from_setting(settings.update_channel.as_deref(), &current);
+                if o.json {
+                    print_json(
+                        json!({ "channel": ch.id(), "setting": settings.update_channel.as_deref().unwrap_or("auto") }),
+                    );
+                } else {
+                    println!("{} ({})", ch.id(), settings.update_channel.as_deref().unwrap_or("auto"));
+                }
+                return Ok(());
+            };
+            settings.update_channel = match val {
+                "auto" => None,
+                "stable" => Some("stable".into()),
+                "beta" | "prerelease" => Some("beta".into()),
+                _ => return Err(Fail::Usage("update channel must be auto, stable, or beta".into())),
+            };
+            settings.save().map_err(Fail::Failed)?;
+            let eff = qorral_update::Channel::from_setting(settings.update_channel.as_deref(), &current);
+            if o.json {
+                print_json(json!({ "channel": eff.id(), "setting": val }));
+            } else {
+                println!("Update channel set to {val} (following {})", eff.id());
+            }
+            Ok(())
+        }
+        "check" | "install" => {
+            let policy = crate::update::Policy {
+                enabled: settings.update_check,
+                channel: settings.update_channel.clone(),
+                force: true,
+                allow_debug: true,
+            };
+            let outcome = crate::update::check(&policy).map_err(Fail::Failed)?;
+            match outcome {
+                crate::update::Outcome::Found(cand) => {
+                    if sub == "install" {
+                        crate::update::install(&cand).map_err(Fail::Failed)?;
+                        if o.json {
+                            print_json(json!({ "updating_to": cand.version.to_string(), "started": true }));
+                        } else {
+                            println!("Verified Qorral {} setup; installer started.", cand.version);
+                        }
+                    } else if o.json {
+                        print_json(json!({
+                            "current": current.to_string(),
+                            "available": cand.version.to_string(),
+                            "setup_url": cand.setup_url,
+                            "installed": crate::update::installed(),
+                        }));
+                    } else {
+                        println!("Qorral {} is available (current: {current}).", cand.version);
+                        if crate::update::installed() {
+                            println!("Install it:  qorral update install");
+                        } else {
+                            println!("Download:    {}", qorral_update::RELEASE_PAGE);
+                        }
+                    }
+                    Ok(())
+                }
+                crate::update::Outcome::UpToDate => {
+                    if o.json {
+                        print_json(json!({ "current": current.to_string(), "available": Value::Null }));
+                    } else {
+                        println!("Qorral {current} is up to date.");
+                    }
+                    Ok(())
+                }
+                crate::update::Outcome::Off(why) => Err(Fail::Failed(why)),
+                crate::update::Outcome::Skipped => Ok(()),
+            }
+        }
+        other => {
+            Err(Fail::Usage(format!("unknown update command `{other}` (check, install, channel, status, on, off)")))
+        }
+    }
+}
+
+/// Internal PATH helper called by the Windows NSIS installer so arbitrarily long
+/// `HKCU\Environment\Path` values are never truncated by NSIS's 1024-byte string cap.
+fn path_cmd(o: &Opts) -> Result<(), Fail> {
+    #[cfg(windows)]
+    {
+        let sub = o.rest.first().map(String::as_str).unwrap_or("");
+        let dir = o.rest.get(1).ok_or_else(|| Fail::Usage("_path needs `add|remove <dir>`".into()))?;
+        let p = Path::new(dir);
+        match sub {
+            "add" => {
+                let changed = qorral_core::host::add_to_user_path(p).map_err(Fail::Failed)?;
+                println!(
+                    "{}",
+                    if changed { format!("Added {} to User PATH", p.display()) } else { "Already on User PATH".into() }
+                );
+                Ok(())
+            }
+            "remove" => {
+                let changed = qorral_core::host::remove_from_user_path(p).map_err(Fail::Failed)?;
+                println!(
+                    "{}",
+                    if changed { format!("Removed {} from User PATH", p.display()) } else { "Not on User PATH".into() }
+                );
+                Ok(())
+            }
+            _ => Err(Fail::Usage("_path needs `add|remove <dir>`".into())),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = o;
+        Err(Fail::Failed("_path is Windows-only".into()))
+    }
 }
 
 fn presets(o: &Opts) -> Result<(), Fail> {

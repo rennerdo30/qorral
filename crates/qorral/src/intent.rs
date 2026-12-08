@@ -45,12 +45,22 @@ pub enum Verb {
     ForceOff,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemAction {
+    InstallQemu,
+    EnableAccel,
+    CheckUpdate,
+    InstallUpdate,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     /// Create a machine (Enter asks for its install image).
     Create(Draft),
     /// Act on a machine, by index into the caller's list.
     Machine(Verb, usize),
+    /// App-level setup or update command.
+    System(SystemAction),
 }
 
 /// Words that name a system preset.
@@ -103,6 +113,20 @@ pub fn parse(text: &str, machines: &[(String, bool)]) -> Vec<Intent> {
     let query = rest.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
 
     let mut out = Vec::new();
+    // App-level setup & update commands.
+    if lower.contains("update") {
+        if lower.contains("install") || lower == "update" {
+            out.push(Intent::System(SystemAction::InstallUpdate));
+        }
+        out.push(Intent::System(SystemAction::CheckUpdate));
+    }
+    if lower.contains("qemu") || lower == "setup" || lower.contains("install runtime") || lower.contains("dependencies")
+    {
+        out.push(Intent::System(SystemAction::InstallQemu));
+    }
+    if lower.contains("whpx") || lower.contains("hypervisor") || lower.contains("accel") {
+        out.push(Intent::System(SystemAction::EnableAccel));
+    }
     // Machines whose name contains the words.
     if !query.is_empty() {
         for (i, (name, running)) in machines.iter().enumerate() {

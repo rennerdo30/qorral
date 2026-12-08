@@ -10,7 +10,7 @@
 //! The UI owns no I/O. It paints from data it was given, records damage, and
 //! hands user intents to the window loop as [`Action`]s.
 
-use crate::intent::{self, Draft, Intent, Verb};
+use crate::intent::{self, Draft, Intent, SystemAction, Verb};
 use crate::theme as th;
 use qorral_core::{GpuMode, OsKind};
 use qorral_render::{Canvas, FontId, Rect, TextEngine, mix};
@@ -69,11 +69,27 @@ pub struct VmView {
     pub command: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct HostInfo {
     pub accel: &'static str,
+    pub accel_ready: bool,
+    pub accel_detail: String,
     pub qemu_version: Option<String>,
     pub qemu_found: bool,
+    pub checked: bool,
+}
+
+impl Default for HostInfo {
+    fn default() -> Self {
+        Self {
+            accel: qorral_core::qemu::host_accel(),
+            accel_ready: true,
+            accel_detail: String::new(),
+            qemu_version: None,
+            qemu_found: false,
+            checked: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +118,14 @@ pub enum Action {
     PopOutConsole {
         id: String,
     },
+    /// Download and install Qorral's managed QEMU runtime.
+    InstallQemu,
+    /// Prompt to enable hardware acceleration (Windows Hypervisor Platform).
+    EnableAccel,
+    /// Check GitHub releases for a newer Qorral version right now.
+    CheckUpdate,
+    /// Download, verify, and install the available Qorral update.
+    InstallUpdate,
 }
 
 /// How the window frame looks.
@@ -159,6 +183,8 @@ enum Hit {
     ConsoleCad,
     ConsoleStop,
     Guest,
+    BannerAction,
+    TopUpdate,
 }
 
 pub struct Fonts {
@@ -260,6 +286,12 @@ pub struct Ui {
     open_when_running: Option<String>,
     /// The console has the mouse (relative motion for games).
     pub mouse_captured: bool,
+    /// Live status while downloading/extracting the managed QEMU runtime.
+    pub runtime_status: Option<String>,
+    /// Newer Qorral version available to install (e.g. `"0.1.0-beta.2"`).
+    pub update_available: Option<String>,
+    /// True while downloading/verifying an update.
+    pub update_busy: bool,
 }
 
 impl Ui {
@@ -299,6 +331,9 @@ impl Ui {
             console_live: false,
             open_when_running: None,
             mouse_captured: false,
+            runtime_status: None,
+            update_available: None,
+            update_busy: false,
         };
         ui.layout();
         ui.invalidate();
@@ -470,6 +505,38 @@ impl Ui {
         }
     }
 
+    pub fn set_runtime_status(&mut self, status: Option<String>) {
+        if self.runtime_status != status {
+            let had = self.needs_setup_banner();
+            self.runtime_status = status;
+            if had != self.needs_setup_banner() {
+                self.relayout();
+            } else {
+                self.damage.push(Rect::new(0, 0, self.w, self.bar_h() + self.banner_h()));
+            }
+        }
+    }
+
+    pub fn set_update_available(&mut self, version: Option<String>) {
+        if self.update_available != version {
+            self.update_available = version;
+            self.relayout();
+        }
+    }
+
+    pub fn set_update_busy(&mut self, busy: bool) {
+        if self.update_busy != busy {
+            self.update_busy = busy;
+            self.damage.push(Rect::new(0, 0, self.w, self.bar_h()));
+        }
+    }
+
+    pub fn needs_setup_banner(&self) -> bool {
+        self.console.is_none()
+            && (self.runtime_status.is_some()
+                || (self.host.checked && (!self.host.qemu_found || !self.host.accel_ready)))
+    }
+
     fn selected_index(&self) -> Option<usize> {
         self.selected.as_ref().and_then(|s| self.vms.iter().position(|v| &v.id == s))
     }
@@ -477,7 +544,7 @@ impl Ui {
         self.selected_index().map(|i| &self.vms[i])
     }
 
-    fn relayout(&mut self) {
+    pub fn relayout(&mut self) {
         self.layout();
         self.invalidate();
     }
@@ -486,6 +553,31 @@ impl Ui {
 
     fn bar_h(&self) -> i32 {
         self.p(52.0)
+    }
+    fn banner_h(&self) -> i32 {
+        if self.needs_setup_banner() { self.p(44.0) } else { 0 }
+    }
+    fn banner_rect(&self) -> Rect {
+        Rect::new(0, self.bar_h(), self.w, self.banner_h())
+    }
+    fn banner_button_rect(&self) -> Rect {
+        let b = self.banner_rect();
+        if b.is_empty() {
+            return Rect::default();
+        }
+        let bw = self.p(144.0);
+        let bh = self.p(28.0);
+        Rect::new(b.right() - self.p(20.0) - bw, b.y + (b.h - bh) / 2, bw, bh)
+    }
+    fn top_update_rect(&self) -> Rect {
+        let Some(ver) = &self.update_available else { return Rect::default() };
+        let label = if self.update_busy { "Updating…".to_string() } else { format!("↑ {ver}") };
+        let w = (label.chars().count() as f32 * self.fs(7.2) + self.fs(24.0)).round() as i32;
+        let h = self.p(26.0);
+        let right = if self.caption_rect().is_empty() { self.w } else { self.caption_rect().x };
+        // Place cleanly to the left of the WHPX + QEMU status pills (~200 px at 1x).
+        let x = (right - self.p(200.0) - w).max(self.mac_inset() + self.p(130.0));
+        Rect::new(x, (self.bar_h() - h) / 2, w, h)
     }
     fn dock_h(&self) -> i32 {
         if self.vms.is_empty() { 0 } else { self.p(138.0) }
@@ -510,9 +602,18 @@ impl Ui {
             let h = self.p(56.0);
             Rect::new((self.w - w) / 2, self.h / 2 - self.p(40.0), w, h)
         } else {
-            let w = self.p(620.0).min(self.w - self.p(560.0)).max(self.p(260.0));
+            let right_limit = if self.update_available.is_some() {
+                self.top_update_rect().x - self.p(16.0)
+            } else {
+                let cap = if self.caption_rect().is_empty() { self.w } else { self.caption_rect().x };
+                cap - self.p(210.0)
+            };
+            let left_limit = self.mac_inset() + self.p(136.0);
+            let max_sym = ((right_limit - self.w / 2).min(self.w / 2 - left_limit) * 2).max(self.p(240.0));
+            let w = self.p(620.0).min(max_sym).min((right_limit - left_limit).max(self.p(180.0)));
             let h = self.p(36.0);
-            Rect::new((self.w - w) / 2, (self.bar_h() - h) / 2, w, h)
+            let x = ((self.w - w) / 2).min(right_limit - w).max(left_limit);
+            Rect::new(x, (self.bar_h() - h) / 2, w, h)
         }
     }
     /// Where the guest's screen goes while a console is open: everything under the title row.
@@ -539,7 +640,7 @@ impl Ui {
         Rect::new(cad.x - self.p(8.0) - self.p(104.0), cad.y, self.p(104.0), cad.h)
     }
     fn stage_rect(&self) -> Rect {
-        let y = self.bar_h();
+        let y = self.bar_h() + self.banner_h();
         Rect::new(0, y, self.w - self.drawer_w(), self.h - y - self.dock_h())
     }
     /// The guest screen's bezel, fitted to the stage at the guest's aspect.
@@ -631,6 +732,13 @@ impl Ui {
                 hits.push((self.result_rect(i), Hit::Result(i)));
             }
         }
+        let upd = self.top_update_rect();
+        if !upd.is_empty() {
+            hits.push((upd, Hit::TopUpdate));
+        }
+        if self.needs_setup_banner() && self.runtime_status.is_none() {
+            hits.push((self.banner_button_rect(), Hit::BannerAction));
+        }
         hits.push((self.bar_rect(), Hit::Bar));
         if self.vms.is_empty() {
             if !self.results_open() {
@@ -666,7 +774,7 @@ impl Ui {
         let c = self.caption_rect();
         let bw = c.w / 3;
         let b = self.bar_rect();
-        let controls = if self.console.is_some() {
+        let mut controls = if self.console.is_some() {
             let (back, _, stop) = self.console_buttons();
             vec![(back.x, back.right()), (self.popout_button().x, stop.right())]
         } else if self.vms.is_empty() {
@@ -674,6 +782,12 @@ impl Ui {
         } else {
             vec![(b.x, b.right())]
         };
+        if self.console.is_none() {
+            let upd = self.top_update_rect();
+            if !upd.is_empty() {
+                controls.push((upd.x, upd.right()));
+            }
+        }
         TitleGeometry {
             height: self.bar_h(),
             controls,
@@ -756,6 +870,8 @@ impl Ui {
                     | Hit::ConsolePopOut
                     | Hit::ConsoleCad
                     | Hit::ConsoleStop
+                    | Hit::BannerAction
+                    | Hit::TopUpdate
             )
         )
     }
@@ -827,6 +943,18 @@ impl Ui {
                     self.actions.push(Action::Stop { id, force: false });
                 }
             }
+            Some(Hit::BannerAction) => {
+                if !self.host.qemu_found {
+                    self.actions.push(Action::InstallQemu);
+                } else if !self.host.accel_ready {
+                    self.actions.push(Action::EnableAccel);
+                }
+            }
+            Some(Hit::TopUpdate) => {
+                if !self.update_busy {
+                    self.actions.push(Action::InstallUpdate);
+                }
+            }
             Some(Hit::Guest) | None => {}
         }
     }
@@ -891,6 +1019,12 @@ impl Ui {
                     Verb::ForceOff => self.actions.push(Action::Stop { id, force: true }),
                 }
             }
+            Intent::System(act) => match act {
+                SystemAction::InstallQemu => self.actions.push(Action::InstallQemu),
+                SystemAction::EnableAccel => self.actions.push(Action::EnableAccel),
+                SystemAction::CheckUpdate => self.actions.push(Action::CheckUpdate),
+                SystemAction::InstallUpdate => self.actions.push(Action::InstallUpdate),
+            },
         }
         self.query.clear();
         self.refresh_results();
@@ -996,11 +1130,65 @@ impl Ui {
                 self.paint_drawer(cv);
             }
         }
+        self.paint_setup_banner(cv);
         self.paint_bar(cv);
         if self.results_open() {
             self.paint_results(cv);
         }
         self.paint_toast(cv);
+    }
+
+    fn paint_setup_banner(&mut self, cv: &mut Canvas) {
+        let r = self.banner_rect();
+        if r.is_empty() || cv.clip().intersect(r).is_empty() {
+            return;
+        }
+        let (reg, semi) = (self.f.regular, self.f.semi);
+        cv.fill(r, 0x131824);
+        cv.fill(Rect::new(r.x, r.bottom() - 1, r.w, 1), th::BORDER);
+        let (dot, msg, btn) = if let Some(status) = self.runtime_status.clone() {
+            (th::BUSY, status, None)
+        } else if !self.host.qemu_found {
+            (
+                th::ACCENT,
+                "QEMU runtime is needed to create and run virtual machines. Qorral can download and verify it automatically."
+                    .to_string(),
+                Some("Install QEMU"),
+            )
+        } else {
+            let detail = if self.host.accel_detail.is_empty() {
+                format!("{} hardware acceleration is not enabled.", self.host.accel.to_uppercase())
+            } else {
+                self.host.accel_detail.clone()
+            };
+            (th::BUSY, detail, if cfg!(windows) { Some("Enable WHPX…") } else { None })
+        };
+        let cy = r.y as f32 + r.h as f32 / 2.0;
+        cv.fill_circle(r.x as f32 + self.fs(24.0), cy, self.fs(4.0), dot);
+        let br = self.banner_button_rect();
+        let text_x = r.x as f32 + self.fs(38.0);
+        let avail = (if btn.is_some() { br.x } else { r.right() - self.p(20.0) }) as f32 - text_x - self.fs(16.0);
+        let s13 = self.fs(13.0);
+        let bl = self.baseline(r, reg, s13);
+        self.te.draw(cv, reg, s13, text_x, bl, &msg, th::TEXT, avail.max(0.0));
+        if let Some(label) = btn {
+            let hover = self.hover == Some(Hit::BannerAction);
+            let bg = if hover { mix(th::ACCENT, 0xFFFFFF, 30) } else { th::ACCENT };
+            cv.fill_round(br, self.fs(8.0), bg);
+            let s12 = self.fs(12.5);
+            let lw = self.te.measure(semi, s12, label);
+            let bbl = self.baseline(br, semi, s12);
+            self.te.draw(
+                cv,
+                semi,
+                s12,
+                br.x as f32 + (br.w as f32 - lw) / 2.0,
+                bbl,
+                label,
+                th::ACCENT_TEXT,
+                br.w as f32,
+            );
+        }
     }
 
     fn paint_toast(&mut self, cv: &mut Canvas) {
@@ -1127,14 +1315,33 @@ impl Ui {
         let hb = (bar.h as f32 / 2.0 + self.te.ascent(reg, s12) * 0.36).round();
         let items = [
             (
-                if self.host.qemu_found {
+                if self.runtime_status.is_some() {
+                    "Installing QEMU…".to_string()
+                } else if self.host.qemu_found {
                     format!("QEMU {}", self.host.qemu_version.clone().unwrap_or_default())
-                } else {
+                } else if self.host.checked {
                     "QEMU not found".to_string()
+                } else {
+                    "Checking QEMU…".to_string()
                 },
-                if self.host.qemu_found { th::RUNNING } else { th::FAILED },
+                if self.runtime_status.is_some() {
+                    th::BUSY
+                } else if self.host.qemu_found {
+                    th::RUNNING
+                } else if self.host.checked {
+                    th::FAILED
+                } else {
+                    th::OFF
+                },
             ),
-            (self.host.accel.to_uppercase(), th::RUNNING),
+            (
+                if self.host.checked && !self.host.accel_ready {
+                    format!("{} off", self.host.accel.to_uppercase())
+                } else {
+                    self.host.accel.to_uppercase()
+                },
+                if !self.host.checked || self.host.accel_ready { th::RUNNING } else { th::BUSY },
+            ),
         ];
         for (text, dot) in items {
             let w = self.te.measure(reg, s12, &text);
@@ -1143,6 +1350,23 @@ impl Ui {
             x -= self.fs(9.0);
             cv.fill_circle(x, bar.h as f32 / 2.0, self.fs(3.0), dot);
             x -= self.fs(20.0);
+        }
+        if let Some(ver) = self.update_available.clone() {
+            let ur = self.top_update_rect();
+            let hover = self.hover == Some(Hit::TopUpdate);
+            let bg = if self.update_busy {
+                th::CARD
+            } else if hover {
+                mix(th::ACCENT, 0xFFFFFF, 30)
+            } else {
+                th::ACCENT
+            };
+            let fg = if self.update_busy { th::MUTED } else { th::ACCENT_TEXT };
+            cv.fill_round(ur, ur.h as f32 / 2.0, bg);
+            let label = if self.update_busy { "Updating…".to_string() } else { format!("↑ {ver}") };
+            let lw = self.te.measure(semi, s12, &label);
+            let ub = self.baseline(ur, semi, s12);
+            self.te.draw(cv, semi, s12, ur.x as f32 + (ur.w as f32 - lw) / 2.0, ub, &label, fg, ur.w as f32);
         }
         self.paint_caption(cv);
 
@@ -1547,7 +1771,12 @@ impl Ui {
         let Some(v) = self.selected_vm().cloned() else { return };
         let (reg, semi, mono) = (self.f.regular, self.f.semi, self.f.mono);
         let dw = self.drawer_w();
-        let r = Rect::new(self.w - dw, self.bar_h(), dw, self.h - self.bar_h() - self.dock_h());
+        let r = Rect::new(
+            self.w - dw,
+            self.bar_h() + self.banner_h(),
+            dw,
+            self.h - self.bar_h() - self.banner_h() - self.dock_h(),
+        );
         cv.fill(r, th::PANEL);
         cv.fill(Rect::new(r.x, r.y, 1, r.h), th::BORDER);
         let x = r.x as f32 + self.fs(24.0);
@@ -1659,6 +1888,39 @@ impl Ui {
                         v.thumb.clone(),
                     )
                 }
+                Intent::System(act) => match act {
+                    SystemAction::InstallQemu => (
+                        "Install QEMU runtime".to_string(),
+                        "Download and verify Qorral's QEMU bundle automatically".to_string(),
+                        th::ACCENT,
+                        "Q".into(),
+                        None,
+                    ),
+                    SystemAction::EnableAccel => (
+                        "Enable hardware acceleration".to_string(),
+                        "Enable Windows Hypervisor Platform (WHPX)".to_string(),
+                        th::BUSY,
+                        "H".into(),
+                        None,
+                    ),
+                    SystemAction::CheckUpdate => (
+                        "Check for updates".to_string(),
+                        "Look for a newer Qorral release on GitHub".to_string(),
+                        th::ACCENT,
+                        "↑".into(),
+                        None,
+                    ),
+                    SystemAction::InstallUpdate => (
+                        "Install update".to_string(),
+                        self.update_available.as_ref().map_or_else(
+                            || "Check and install if a newer version is available".into(),
+                            |v| format!("Download and install Qorral {v}"),
+                        ),
+                        th::RUNNING,
+                        "↑".into(),
+                        None,
+                    ),
+                },
             };
             match thumb {
                 Some(t) => {

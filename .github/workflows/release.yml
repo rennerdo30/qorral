@@ -1,0 +1,165 @@
+name: release
+
+# A version tag builds and tests every package and attaches them to a DRAFT
+# GitHub release. A tag with "-" (e.g. v0.1.0-beta.1) becomes a prerelease.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to build (vX.Y.Z or vX.Y.Z-beta.N)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    name: Windows x64 setup and zip
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Tag matches workspace version
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -notmatch '(?m)^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') { throw 'No workspace version' }
+          if ($env:RELEASE_TAG -cne "v$($Matches[1])") { throw "Tag $env:RELEASE_TAG does not match workspace version $($Matches[1])" }
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about@0.9.3
+      - name: Release build (static CRT)
+        run: cargo build --release --locked -p qorral --target x86_64-pc-windows-msvc
+      - name: Package (pinned NSIS 3.13)
+        shell: pwsh
+        run: |
+          $makensis = ./scripts/fetch-nsis.ps1 -Destination "$env:RUNNER_TEMP/nsis"
+          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $binDir = Join-Path (Join-Path $meta.target_directory 'x86_64-pc-windows-msvc') 'release'
+          ./scripts/package.ps1 -MakeNsis $makensis -BinDir $binDir -Arch x64
+      - name: Installer lifecycle and PATH test on disposable runner
+        shell: pwsh
+        run: |
+          $v = $env:RELEASE_TAG.TrimStart('v')
+          ./scripts/test-installer.ps1 -Setup (Resolve-Path "artifacts/installer/qorral-$v-windows-x64-setup.exe") -Version $v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: |
+            artifacts/installer/qorral-*-windows-x64-setup.exe
+            artifacts/installer/qorral-*-windows-x64.zip
+          if-no-files-found: error
+
+  unix:
+    name: ${{ matrix.name }} archive
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS arm64, os: macos-latest, target: aarch64-apple-darwin, suffix: macos-arm64 }
+          - { name: macOS x64, os: macos-latest, target: x86_64-apple-darwin, suffix: macos-x64 }
+          - { name: Linux x64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, suffix: linux-x64 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, suffix: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - run: rustup target add ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about@0.9.3
+      - name: Build and archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p qorral --target ${{ matrix.target }}
+          v="${RELEASE_TAG#v}"
+          dir="qorral-$v-${{ matrix.suffix }}"
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          mkdir -p "dist/$dir"
+          install -m 755 "$target/${{ matrix.target }}/release/qorral" "dist/$dir/qorral"
+          install -m 755 "$target/${{ matrix.target }}/release/qorral-gui" "dist/$dir/qorral-gui"
+          cp LICENSE "dist/$dir/LICENSE.txt"
+          cargo about generate -o "dist/$dir/THIRD-PARTY-NOTICES.txt" about.hbs
+          tar -C dist -czf "dist/$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.suffix }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  draft:
+    name: draft release
+    needs: [windows, unix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create or refresh draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          (cd dist && sha256sum qorral-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          awk -v v="$version" '$0 ~ "^## "v"[[:space:]]*$" {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md || true
+          {
+            echo
+            echo "**Install:**"
+            echo "- **Windows:** run \`qorral-$version-windows-x64-setup.exe\` (per-user, no admin rights). Adds \`qorral\` to your user \`PATH\` and downloads the verified QEMU runtime automatically."
+            echo "- **macOS & Linux:** unpack the \`.tar.gz\` archive, put \`qorral\` and \`qorral-gui\` on your \`PATH\`, and run \`qorral setup\`."
+            echo
+            echo "Installed Windows copies check for updates daily and verify every download against \`SHA256SUMS.txt\`."
+          } >> notes.md
+          flags=(--draft --verify-tag --title "Qorral $RELEASE_TAG" --notes-file notes.md)
+          case "$RELEASE_TAG" in *-*) flags+=(--prerelease) ;; esac
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "Release $RELEASE_TAG is already published; nothing changed." >&2
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* "${flags[@]}"
+          fi
+          echo "Draft release $RELEASE_TAG ready."
