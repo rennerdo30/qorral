@@ -71,6 +71,31 @@ pub fn write_icon_png(path: &std::path::Path, size: u32) -> Result<(), String> {
     crate::snapshot::write_png(path, &rgba, s as usize, s as usize)
 }
 
+/// Small (title bar) and big (taskbar / Alt+Tab) icon pixel sizes for `scale`.
+pub fn sizes(scale: f64) -> (u32, u32) {
+    let s = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
+    ((16.0 * s).round() as u32, (32.0 * s).round() as u32)
+}
+
+fn winit_icon(size: u32) -> Option<winit::window::Icon> {
+    let s = size.clamp(16, 256);
+    winit::window::Icon::from_rgba(render_rgba(s), s, s).ok()
+}
+
+/// Applies both the small window icon and the Windows taskbar / Alt+Tab big icon
+/// (`WM_SETICON` `ICON_BIG`) at the monitor's exact DPI scale.
+pub fn apply(window: &winit::window::Window, scale: f64) {
+    let (small, big) = sizes(scale);
+    window.set_window_icon(winit_icon(small));
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::WindowExtWindows;
+        window.set_taskbar_icon(winit_icon(big));
+    }
+    #[cfg(not(windows))]
+    let _ = big;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +111,9 @@ mod tests {
         let small = render_rgba(26);
         assert_eq!(small.len(), 26 * 26 * 4);
         assert_eq!(small[3], 0);
+        assert_eq!(sizes(1.0), (16, 32));
+        assert_eq!(sizes(1.5), (24, 48));
+        assert_eq!(sizes(2.0), (32, 64));
+        assert_eq!(sizes(f64::NAN), (16, 32));
     }
 }

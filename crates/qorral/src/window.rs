@@ -964,11 +964,8 @@ impl App {
         self.render();
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
-            // Set window icon after the first frame so icon decoding never sits on the startup path.
-            let (iw, ih, rgba) = crate::icon::icon_64();
-            if let Ok(icon) = winit::window::Icon::from_rgba(rgba, iw, ih) {
-                g.window.set_window_icon(Some(icon));
-            }
+            // Set small + taskbar (ICON_BIG) icons after the first frame so decoding never sits on the startup path.
+            crate::icon::apply(&g.window, g.window.scale_factor());
         }
         // Daily background update check after the first frame (never in smoke/debug runs).
         if !self.smoke && !self.update_checked {
@@ -1029,6 +1026,7 @@ impl App {
                 _ => continue,
             };
             platform::dark_title_bar(hwnd);
+            crate::icon::apply(&window, window.scale_factor());
             let sz = window.inner_size();
             let p = self.proxy.clone();
             let notify: crate::console::Notify = Arc::new(move |ev| send(&p, UserEvent::Console(ev)));
@@ -1356,6 +1354,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.after_input();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(g) = &self.gfx {
+                    crate::icon::apply(&g.window, scale_factor);
+                }
                 if let Some(ui) = &mut self.ui {
                     ui.resize(self.size.0, self.size.1, scale_factor as f32);
                 }

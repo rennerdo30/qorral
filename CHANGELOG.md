@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.0-beta.3
+
+Taskbar and Alt+Tab icon fix on Windows.
+
+- **Taskbar & Alt+Tab icon:** Qorral now sets both the small window icon and the DPI-scaled big taskbar icon (`WM_SETICON` `ICON_BIG`) on startup, on DPI changes, and on pop-out console windows, and the Windows installer notifies Explorer (`SHChangeNotify`) to clear cached icons on upgrade.
+
 ## 0.1.0-beta.2
 
 Proper native Windows installer styling, accurate disk-space reporting, and a new SVG-based Qorral logo.

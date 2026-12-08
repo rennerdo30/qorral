@@ -329,6 +329,8 @@ Function RD_Install
   IfErrors rd_transaction_failed
   !insertmacro RD_CleanBackup
   !insertmacro RD_CleanStage
+  ; Flush Windows Explorer's icon cache so upgraded binaries and shortcuts show the new icon immediately.
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   ; Register $INSTDIR on User PATH safely via Qorral's Rust helper (no 1024-byte limit).
   ${If} $PathChoice == 1
