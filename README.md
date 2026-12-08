@@ -2,7 +2,7 @@
 
 A fast virtual machine manager for Windows, Linux and macOS, built on QEMU.
 
-> **Status: first public beta (`0.1.0-beta.3`).** Ready to install and try; expect rapid iteration before 1.0.
+> **Status: first public beta (`0.1.0-beta.4`).** Ready to install and try; expect rapid iteration before 1.0.
 
 - **Every machine at a glance:** live guest screens, state and hardware on one screen, plus a natural-language intent bar (`fedora 16gb vulkan`, `start arch`).
 - **Made for speed:** the window paints its first frame in about 20–30 ms, draws only what changed, and idles at zero CPU. A remote desktop mode switches to CPU rendering, no motion and damage-only updates.

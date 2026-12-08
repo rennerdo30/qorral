@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0-beta.4
+
+- **Fixed: copy and paste in the intent bar.** Ctrl+V and Shift+Insert paste the clipboard into the bar, Ctrl+C and Ctrl+Insert copy its text, and Ctrl+X cuts it. Before, every Ctrl shortcut except Ctrl+K was ignored there.
+
 ## 0.1.0-beta.3
 
 Taskbar and Alt+Tab icon fix on Windows.
