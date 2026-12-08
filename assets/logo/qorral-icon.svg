@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Qorral</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#242C47"/>
+      <stop offset="1" stop-color="#0B0E16"/>
+    </linearGradient>
+    <linearGradient id="ring" gradientUnits="userSpaceOnUse" x1="96" y1="88" x2="360" y2="352">
+      <stop offset="0" stop-color="#D2DAFF"/>
+      <stop offset="0.45" stop-color="#8299FF"/>
+      <stop offset="1" stop-color="#4E5FE0"/>
+    </linearGradient>
+    <linearGradient id="tip" gradientUnits="userSpaceOnUse" x1="340" y1="340" x2="444" y2="444">
+      <stop offset="0" stop-color="#8CF5C2"/>
+      <stop offset="1" stop-color="#2DBE76"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B2238"/>
+      <stop offset="1" stop-color="#07080A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="228" cy="228" r="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7B93FF" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#7B93FF" stop-opacity="0"/>
+    </radialGradient>
+    <!-- One silhouette: a rounded frame whose last corner runs out into a point -->
+    <path id="q" fill-rule="evenodd" d="
+      M200 88 H256 A112 112 0 0 1 368 200 V304 L444 444 L304 368 H200 A112 112 0 0 1 88 256 V200 A112 112 0 0 1 200 88 Z
+      M196 148 A48 48 0 0 0 148 196 V260 A48 48 0 0 0 196 308 H260 A48 48 0 0 0 308 260 V196 A48 48 0 0 0 260 148 Z"/>
+    <clipPath id="frame"><path d="M0 0 H512 V160 L160 512 H0 Z"/></clipPath>
+    <clipPath id="point"><path d="M512 180 V512 H180 Z"/></clipPath>
+  </defs>
+
+  <!-- Tile -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="3"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow)"/>
+
+  <!-- The corral: a VM screen held inside the frame -->
+  <rect x="140" y="140" width="176" height="176" rx="52" fill="url(#screen)"/>
+
+  <!-- Frame (bowl of the Q) and the point that breaks out of it (tail of the Q, running green) -->
+  <use href="#q" fill="url(#ring)" clip-path="url(#frame)"/>
+  <use href="#q" fill="url(#tip)" clip-path="url(#point)"/>
+</svg>

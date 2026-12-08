@@ -1,7 +1,8 @@
-; Reusable renner.dev per-user installer, adapted for Qorral.
+; Reusable renner.dev per-user installer, adapted for Qorral (native Windows MUI2).
 ; MIT, copyright 2026 rennerdo30.
 ;
 ; Supports:
+;   - Native Windows MUI2 look (no forced Win32 dark-mode hacks)
 ;   - Per-user install to %LOCALAPPDATA%\Programs\Qorral (no admin required)
 ;   - Transactional Stage -> Backup -> Commit -> Rollback
 ;   - /S /UPDATE silent auto-update (waits up to 30 s for running exes, relaunches)
@@ -27,7 +28,7 @@ Name "${APP_NAME}"
 OutFile "${OUTPUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\${APP_FOLDER}"
 InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "InstallLocation"
-BrandingText "renner.dev"
+BrandingText "${APP_NAME} ${APP_VERSION}"
 VIProductVersion "${PE_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName" "renner.dev"
@@ -39,12 +40,7 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright 2026 rennerdo30"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
-!define MUI_BGCOLOR "${APP_BACKGROUND}"
-!define MUI_TEXTCOLOR "${APP_FOREGROUND}"
-!define MUI_DIRECTORYPAGE_BGCOLOR "${APP_SURFACE}"
 !define MUI_COMPONENTSPAGE_SMALLDESC
-!define MUI_INSTFILESPAGE_COLORS "${APP_FOREGROUND} ${APP_SURFACE}"
-!define MUI_INSTFILESPAGE_PROGRESSBAR colored
 !define MUI_WELCOMEFINISHPAGE_BITMAP "${APP_SIDEBAR}"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "${APP_SIDEBAR}"
 !define MUI_HEADERIMAGE
@@ -53,27 +49,19 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright 2026 rennerdo30"
 !define MUI_HEADERIMAGE_UNBITMAP "${APP_HEADER}"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Install ${APP_NAME}"
-!define MUI_WELCOMEPAGE_TEXT "${APP_TAGLINE}$\r$\n$\r$\n${APP_VERSION} · ${APP_ARCH_LABEL}$\r$\n$\r$\nInstalled for your account without administrator rights. Your virtual machines and settings stay yours."
+!define MUI_WELCOMEPAGE_TEXT "${APP_TAGLINE}$\r$\n$\r$\nVersion ${APP_VERSION} (${APP_ARCH_LABEL})$\r$\n$\r$\nInstalled for your account without administrator rights. Your virtual machines and settings stay yours."
 !define MUI_FINISHPAGE_TITLE "${APP_NAME} is ready"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
-!define MUI_CUSTOMFUNCTION_GUIINIT RD_GuiInit
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW RD_PageShow
+
 !insertmacro MUI_PAGE_WELCOME
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW RD_PageShow
 !insertmacro MUI_PAGE_COMPONENTS
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW RD_PageShow
 !insertmacro MUI_PAGE_DIRECTORY
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW RD_PageShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE RD_InstallLeave
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW RD_PageShow
 !insertmacro MUI_PAGE_FINISH
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.RD_PageShow
 !insertmacro MUI_UNPAGE_CONFIRM
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.RD_PageShow
 !insertmacro MUI_UNPAGE_INSTFILES
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.RD_PageShow
 !insertmacro MUI_UNPAGE_FINISH
 !insertmacro MUI_LANGUAGE "English"
 
@@ -91,12 +79,14 @@ Var NoRuntime
 
 Section "${APP_NAME}" Main
   SectionIn RO
+  AddSize 4500
   Call RD_Install
 SectionEnd
 Section "Add Qorral CLI to PATH" AddPath
   ; Handled in RD_Install via qorral.exe _path add (arbitrary PATH length safe).
 SectionEnd
 Section "Download QEMU runtime" DownloadRuntime
+  AddSize 190000
   ; Handled in RD_Install via qorral.exe setup --runtime-only --quiet.
 SectionEnd
 Section "Start menu shortcut" StartMenu
@@ -108,7 +98,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${Main} "${APP_TAGLINE}"
   !insertmacro MUI_DESCRIPTION_TEXT ${AddPath} "Adds the install folder to your user PATH so `qorral` works in every terminal."
-  !insertmacro MUI_DESCRIPTION_TEXT ${DownloadRuntime} "Downloads and verifies Qorral's QEMU runtime (~69 MB) so you can run VMs right away."
+  !insertmacro MUI_DESCRIPTION_TEXT ${DownloadRuntime} "Downloads and verifies Qorral's prebuilt QEMU runtime (~69 MB download, ~185 MB extracted) so you can run VMs right away."
   !insertmacro MUI_DESCRIPTION_TEXT ${StartMenu} "Find ${APP_NAME} in your Start menu."
   !insertmacro MUI_DESCRIPTION_TEXT ${Desktop} "Add a shortcut to your desktop."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
@@ -120,13 +110,6 @@ Function RD_InstallLeave
 FunctionEnd
 
 !macro RD_Common Prefix
-Function ${Prefix}RD_CloseMutex
-  ${If} $SetupMutex != 0
-    System::Call 'kernel32::CloseHandle(p $SetupMutex)'
-    StrCpy $SetupMutex 0
-  ${EndIf}
-FunctionEnd
-
 Function ${Prefix}RD_CheckPath
   Exch $0
   Push $1
@@ -231,41 +214,15 @@ Function ${Prefix}RD_ValidateDirectory
     StrCpy $Existing 1
   rd_no_owner_${Prefix}:
 FunctionEnd
-
-Function ${Prefix}RD_ThemeChildren
-  Exch $0
-  Push $1
-  Push $2
-  SetCtlColors $0 "${APP_FOREGROUND}" "${APP_BACKGROUND}"
-  System::Call 'user32::GetWindow(p r0,i 5)p.r1'
-  ${DoWhile} $1 != 0
-    System::Call 'user32::GetClassNameW(p r1,w .r2,i ${NSIS_MAX_STRLEN})'
-    ${If} $2 != "Button"
-      SetCtlColors $1 "${APP_FOREGROUND}" "${APP_BACKGROUND}"
-    ${EndIf}
-    System::Call 'user32::GetWindow(p r1,i 2)p.r1'
-  ${Loop}
-  Pop $2
-  Pop $1
-  Pop $0
-FunctionEnd
-
-Function ${Prefix}RD_PageShow
-  Push $HWNDPARENT
-  Call ${Prefix}RD_ThemeChildren
-  FindWindow $0 "#32770" "" $HWNDPARENT
-  ${If} $0 != 0
-    Push $0
-    Call ${Prefix}RD_ThemeChildren
-  ${EndIf}
-FunctionEnd
 !macroend
 !insertmacro RD_Common ""
 !insertmacro RD_Common "un."
 
-Function RD_GuiInit
-  System::Call 'dwmapi::DwmSetWindowAttribute(p $HWNDPARENT,i 20,*i 1,i 4)'
-  Call RD_PageShow
+Function RD_CloseMutex
+  ${If} $SetupMutex != 0
+    System::Call 'kernel32::CloseHandle(p $SetupMutex)'
+    StrCpy $SetupMutex 0
+  ${EndIf}
 FunctionEnd
 
 Function .onInit

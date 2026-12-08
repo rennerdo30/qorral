@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.0-beta.2
+
+Proper native Windows installer styling, accurate disk-space reporting, and a new SVG-based Qorral logo.
+
+- **Windows installer (native MUI2):** removed the forced Win32 dark-mode hack so all installer controls, checkboxes, buttons, and text render crisply with native Windows styling and clean light-mode artwork.
+- **Accurate installer space required:** Components page now reports real disk sizes for Qorral (~4.5 MB) and the optional QEMU runtime (~190 MB) instead of `0.0 KB`.
+- **New SVG app logo:** designed a dedicated geometric SVG mark (`assets/logo/qorral-icon.svg`) and updated the embedded executable icon, window icon, and installer artwork to use it.
+
 ## 0.1.0-beta.1
 
 The first public beta of Qorral: install, set up QEMU automatically, and run virtual machines from the GUI or CLI.

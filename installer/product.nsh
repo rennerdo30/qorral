@@ -1,4 +1,4 @@
-; Qorral product metadata and dark palette for the shared renner.dev NSIS template.
+; Qorral product metadata for the native Windows MUI2 NSIS installer.
 !define APP_ID "Qorral"
 !define APP_NAME "Qorral"
 !define APP_FOLDER "Qorral"
@@ -22,8 +22,3 @@
 !define APP_ICON "..\crates\qorral\assets\qorral.ico"
 !define APP_SIDEBAR "art\sidebar.bmp"
 !define APP_HEADER "art\header.bmp"
-; Qorral dark palette (crates/qorral/src/theme.rs).
-!define APP_BACKGROUND "0D0F13"
-!define APP_FOREGROUND "E9EDF3"
-!define APP_SURFACE "161A21"
-!define APP_ACCENT "7B93FF"

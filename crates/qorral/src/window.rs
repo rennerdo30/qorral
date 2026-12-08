@@ -964,8 +964,9 @@ impl App {
         self.render();
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
-            // Set window icon after the first frame so icon rasterisation never sits on the startup path.
-            if let Ok(icon) = winit::window::Icon::from_rgba(crate::icon::render_rgba(64), 64, 64) {
+            // Set window icon after the first frame so icon decoding never sits on the startup path.
+            let (iw, ih, rgba) = crate::icon::icon_64();
+            if let Ok(icon) = winit::window::Icon::from_rgba(rgba, iw, ih) {
                 g.window.set_window_icon(Some(icon));
             }
         }

@@ -292,6 +292,8 @@ pub struct Ui {
     pub update_available: Option<String>,
     /// True while downloading/verifying an update.
     pub update_busy: bool,
+    /// Cached title-bar logo scaled to the current DPI (`size`, RGBA).
+    logo: (usize, Vec<u8>),
 }
 
 impl Ui {
@@ -334,6 +336,7 @@ impl Ui {
             runtime_status: None,
             update_available: None,
             update_busy: false,
+            logo: (0, Vec::new()),
         };
         ui.layout();
         ui.invalidate();
@@ -1293,17 +1296,13 @@ impl Ui {
         if cv.clip().intersect(bar).is_empty() && cv.clip().intersect(self.bar_rect()).is_empty() {
             return;
         }
-        // Mark: a rounded square holding a ring with a tail (the Q).
-        let m = self.p(24.0);
-        let mr = Rect::new(self.mac_inset() + self.p(20.0), (bar.h - m) / 2, m, m);
-        cv.fill_round(mr, self.fs(7.0), th::ACCENT);
-        let (cx, cy) = (mr.x as f32 + m as f32 / 2.0, mr.y as f32 + m as f32 / 2.0);
-        cv.ring(cx, cy, self.fs(6.0), self.fs(2.4), th::ACCENT_TEXT);
-        cv.stroke(
-            &[(cx + self.fs(2.8), cy + self.fs(2.8)), (cx + self.fs(6.6), cy + self.fs(6.6))],
-            self.fs(2.4),
-            th::ACCENT_TEXT,
-        );
+        // Mark: Qorral's SVG-derived logo, scaled once per DPI.
+        let m = self.p(26.0).max(16) as usize;
+        if self.logo.0 != m {
+            self.logo = (m, crate::icon::render_rgba(m as u32));
+        }
+        let mr = Rect::new(self.mac_inset() + self.p(18.0), (bar.h - m as i32) / 2, m as i32, m as i32);
+        cv.draw_rgba_scaled(mr, m, m, &self.logo.1);
         let s16 = self.fs(16.0);
         let b = (bar.h as f32 / 2.0 + self.te.ascent(semi, s16) * 0.36).round();
         self.te.draw(cv, semi, s16, mr.right() as f32 + self.fs(10.0), b, "Qorral", th::TEXT, 120.0 * self.scale);
