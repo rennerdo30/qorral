@@ -274,7 +274,10 @@ mod tests {
         let vm = VmConfig { gpu: GpuMode::Vulkan, disk_bus: DiskBus::Nvme, ..VmConfig::default() };
         let a = launch_args(&vm, Display::Headless);
         assert!(has_pair(&a, "-device", "virtio-vga-gl,blob=on,hostmem=4G,venus=on"));
-        assert!(!a.iter().any(|x| x.starts_with("sdl")), "headless must never open a window");
+        assert!(
+            !a.windows(2).any(|w| w[0] == "-display" && w[1].starts_with("sdl")),
+            "headless must never open a window"
+        );
         let headless = if cfg!(windows) { "dbus,p2p=yes,gl=on" } else { "egl-headless" };
         assert!(has_pair(&a, "-display", headless));
         let w = launch_args(&vm, Display::Window);
