@@ -183,6 +183,22 @@ fn guest_button(b: MouseButton) -> Option<qorral_display::Button> {
     })
 }
 
+/// Ctrl+C / Ctrl+X in the intent bar: its text goes to the clipboard.
+fn copy(text: Option<String>) {
+    if let Some(text) = text
+        && !platform::set_clipboard_text(&text)
+    {
+        eprintln!("qorral: could not copy to the clipboard");
+    }
+}
+
+/// Ctrl+V / Shift+Insert: the clipboard's text goes to the intent bar.
+fn paste(ui: &mut Ui) {
+    if let Some(text) = platform::clipboard_text() {
+        ui.paste(&text);
+    }
+}
+
 #[cfg(windows)]
 fn wheel_up(d: &MouseScrollDelta) -> bool {
     match d {
@@ -1463,6 +1479,13 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(ui) = &mut self.ui {
                     match &event.logical_key {
                         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("k") => ui.key_focus_search(),
+                        // Clipboard in the intent bar, with the Windows
+                        // Ctrl+Insert / Shift+Insert aliases.
+                        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => copy(ui.copy_query()),
+                        Key::Named(NamedKey::Insert) if ctrl => copy(ui.copy_query()),
+                        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => copy(ui.cut_query()),
+                        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => paste(ui),
+                        Key::Named(NamedKey::Insert) if shift => paste(ui),
                         Key::Named(NamedKey::Escape) => ui.key_escape(),
                         Key::Named(NamedKey::Backspace) => ui.key_backspace(),
                         Key::Named(NamedKey::Enter) => ui.key_enter(),
