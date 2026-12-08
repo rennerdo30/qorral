@@ -1,5 +1,6 @@
 //! Platform specifics: remote-session detection, cloaked windows for agent
-//! smoke runs, the dark title bar and the system file picker.
+//! smoke runs, the dark title bar, the system file picker and the
+//! clipboard.
 
 /// True inside a remote desktop session: the UI switches to its remote mode
 /// (CPU renderer, no motion, solid fills, damage-only presents).
@@ -121,6 +122,112 @@ mod win_pick {
             }
             let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             Some(String::from_utf16_lossy(&buf[..n])).filter(|p| !p.is_empty())
+        }
+    }
+}
+
+/// Text on the system clipboard (`None` when it holds none).
+pub fn clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_clip::read()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Puts text on the system clipboard; false when that failed.
+pub fn set_clipboard_text(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win_clip::write(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+#[cfg(windows)]
+mod win_clip {
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    /// Closes the clipboard when dropped.
+    struct Open;
+
+    impl Open {
+        fn new() -> Option<Open> {
+            // SAFETY: a null owner window is allowed; a successful open is
+            // paired with CloseClipboard in Drop.
+            (unsafe { OpenClipboard(std::ptr::null_mut()) } != 0).then_some(Open)
+        }
+    }
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            // SAFETY: only constructed after a successful OpenClipboard.
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    pub(super) fn write(text: &str) -> bool {
+        let data: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let Some(_open) = Open::new() else {
+            return false;
+        };
+        // SAFETY: the clipboard is open (guard above). The block is
+        // allocated with the needed size, filled with exactly `data` and
+        // unlocked before the system takes it via SetClipboardData; on
+        // failure we free it ourselves.
+        unsafe {
+            EmptyClipboard();
+            let block = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+            if block.is_null() {
+                return false;
+            }
+            let dst = GlobalLock(block) as *mut u16;
+            if dst.is_null() {
+                GlobalFree(block);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            GlobalUnlock(block);
+            if SetClipboardData(CF_UNICODETEXT as u32, block as HANDLE).is_null() {
+                GlobalFree(block);
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn read() -> Option<String> {
+        let _open = Open::new()?;
+        // SAFETY: the clipboard is open. The handle belongs to the system;
+        // we only lock it, read up to the terminating NUL and unlock it.
+        unsafe {
+            let handle = GetClipboardData(CF_UNICODETEXT as u32);
+            if handle.is_null() {
+                return None;
+            }
+            let src = GlobalLock(handle) as *const u16;
+            if src.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *src.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(src, len));
+            GlobalUnlock(handle);
+            Some(text)
         }
     }
 }

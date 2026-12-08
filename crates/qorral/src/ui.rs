@@ -1048,6 +1048,27 @@ impl Ui {
         self.relayout();
     }
 
+    /// Ctrl+C: the intent bar's text while it has focus (the bar has no
+    /// partial selection, so the whole line).
+    pub fn copy_query(&self) -> Option<String> {
+        (self.bar_focus && !self.query.is_empty()).then(|| self.query.clone())
+    }
+
+    /// Ctrl+X: the intent bar's text, and the bar is cleared.
+    pub fn cut_query(&mut self) -> Option<String> {
+        let text = self.copy_query()?;
+        self.query.clear();
+        self.result_sel = 0;
+        self.refresh_results();
+        self.relayout();
+        Some(text)
+    }
+
+    /// Ctrl+V: the clipboard's first line goes to the bar, as if typed.
+    pub fn paste(&mut self, clipboard: &str) {
+        self.text(clipboard.lines().next().unwrap_or(""));
+    }
+
     pub fn key_backspace(&mut self) {
         if self.query.pop().is_some() {
             self.refresh_results();
@@ -2142,6 +2163,22 @@ pub fn uptime(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_intent_bar_copies_cuts_and_pastes() {
+        let mut te = TextEngine::new();
+        let Some(fonts) = load_fonts(&mut te) else {
+            return; // no system UI font on this runner
+        };
+        let mut ui = Ui::new(te, fonts, 1280, 800, 1.0);
+        assert_eq!(ui.copy_query(), None);
+        ui.paste("new windows vm\r\nsecond line");
+        assert_eq!(ui.query, "new windows vm");
+        assert_eq!(ui.copy_query().as_deref(), Some("new windows vm"));
+        assert_eq!(ui.cut_query().as_deref(), Some("new windows vm"));
+        assert!(ui.query.is_empty());
+        assert_eq!(ui.cut_query(), None);
+    }
 
     #[test]
     fn coalesce_joins_overlaps_and_caps_count() {
