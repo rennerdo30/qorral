@@ -3,9 +3,12 @@
 //! All network, file, and system operations here are blocking and run on
 //! worker threads (or from the CLI). Nothing runs on the UI thread.
 
-use qorral_core::host::{QemuInstall, app_data_dir};
+#[cfg(windows)]
+use qorral_core::host::QemuInstall;
+use qorral_core::host::app_data_dir;
 use qorral_update::{Candidate, Channel, RuntimeProgress, Version};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 

@@ -23,8 +23,11 @@ pub use listener::{BlobImage, Caps, Event};
 #[cfg(windows)]
 pub use sock::SharedMap;
 
+#[cfg(windows)]
 const CONSOLE: &str = "org.qemu.Display1.Console";
+#[cfg(windows)]
 const KEYBOARD: &str = "org.qemu.Display1.Keyboard";
+#[cfg(windows)]
 const MOUSE: &str = "org.qemu.Display1.Mouse";
 
 /// Mouse buttons as QEMU's display numbers them.
