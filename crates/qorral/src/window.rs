@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+#[cfg(windows)]
+use winit::event::MouseScrollDelta;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
@@ -57,6 +59,7 @@ fn send(p: &Proxy, e: UserEvent) {
     }
 }
 
+#[cfg(windows)]
 type WinSurface = Surface<Rc<Window>, Rc<Window>>;
 
 struct Gfx {
@@ -92,11 +95,15 @@ struct App {
     #[cfg(windows)]
     console: Option<crate::console::Console>,
     /// The UI's pixels while a console is open (the compositor shows the title row from it).
+    #[cfg(windows)]
     backing: Vec<u32>,
     /// Remote session: the console's guest area must be drawn completely on the next frame.
+    #[cfg(windows)]
     console_full: bool,
     /// QORRAL_TRACE: CPU-path guest frames (draw and present, ms) and when the batch began.
+    #[cfg(windows)]
     cpu_trace: Option<Vec<f32>>,
+    #[cfg(windows)]
     cpu_trace_t0: Option<Instant>,
     /// The guest's pointer in the main window's console.
     gp: GuestPointer,
@@ -185,6 +192,7 @@ fn wheel_up(d: &MouseScrollDelta) -> bool {
 }
 
 /// Ctrl+Alt+G, the capture toggle (never sent to the guest).
+#[cfg(windows)]
 fn is_capture_key(mods: ModifiersState, event: &winit::event::KeyEvent) -> bool {
     use winit::keyboard::{KeyCode, PhysicalKey};
     mods.control_key() && mods.alt_key() && event.physical_key == PhysicalKey::Code(KeyCode::KeyG)
@@ -200,10 +208,10 @@ struct PopOut {
     cpu: Option<(WinSurface, Vec<u32>)>,
 }
 
+#[cfg(windows)]
 impl PopOut {
     /// Remote session: draws the guest's changed pixels (all of them with `full`) and
     /// presents only those.
-    #[cfg(windows)]
     fn render_cpu(&mut self, full: bool) {
         let Some((surface, backing)) = self.cpu.as_mut() else { return };
         let sz = self.window.inner_size();
@@ -225,6 +233,7 @@ impl PopOut {
 
 /// Copies rectangles `rects` (x, y, w, h) of `backing` (`w` x `h`) into the window's buffer
 /// and presents only them. A buffer of unknown age gets everything.
+#[cfg(windows)]
 fn present_backing(
     surface: &mut Surface<Rc<Window>, Rc<Window>>,
     backing: &[u32],
@@ -327,9 +336,13 @@ pub fn run(args: &GuiArgs, t0: Instant) -> i32 {
         closing: false,
         #[cfg(windows)]
         console: None,
+        #[cfg(windows)]
         backing: Vec::new(),
+        #[cfg(windows)]
         console_full: false,
+        #[cfg(windows)]
         cpu_trace: std::env::var_os("QORRAL_TRACE").map(|_| Vec::with_capacity(300)),
+        #[cfg(windows)]
         cpu_trace_t0: Some(Instant::now()),
         gp: GuestPointer::default(),
         #[cfg(windows)]
