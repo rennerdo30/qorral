@@ -1,0 +1,45 @@
+{
+  "app_name": "Qorral",
+  "display_name": "Qorral",
+  "binary_name": "qorral-gui",
+  "archive_prefix": "qorral",
+  "bundle_id": "dev.renner.qorral",
+  "cargo_package": "qorral",
+  "min_macos": "14.0",
+  "category": "public.app-category.developer-tools",
+  "formats": ["app", "zip", "dmg", "pkg"],
+  "version_args": ["--version"],
+  "version_output_template": "qorral {version}",
+  "icon": {
+    "name": "Qorral",
+    "svg": "assets/logo/qorral-icon.svg",
+    "fallback": "crates/qorral/assets/qorral.ico"
+  },
+  "licenses": {
+    "files": ["LICENSE"],
+    "about_template": "about.hbs"
+  },
+  "extra_binaries": [
+    {
+      "name": "qorral",
+      "sibling_to_main": true,
+      "destination": "Contents/MacOS/qorral",
+      "required": true,
+      "forbid_non_system_dylibs": true
+    }
+  ],
+  "info_plist": {
+    "NSHighResolutionCapable": true,
+    "NSSupportsAutomaticGraphicsSwitching": true
+  },
+  "dmg": {
+    "volume_name": "Qorral {version}",
+    "include_license": true
+  },
+  "pkg": {
+    "identifier": "dev.renner.qorral.pkg",
+    "install_location": "/Applications",
+    "allow_current_user_home": true,
+    "allow_local_system": true
+  }
+}

@@ -32,6 +32,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
+  macos-package:
+    name: macOS app and installers
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      config: installer/macos.json
+      arch: arm64
+      formats: app,zip,dmg,pkg
+      artifact_name: qorral-macos-arm64
   deny:
     name: cargo-deny (licenses)
     runs-on: ubuntu-latest

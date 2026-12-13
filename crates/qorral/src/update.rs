@@ -8,33 +8,13 @@ use qorral_core::host::QemuInstall;
 use qorral_core::host::app_data_dir;
 use qorral_update::{Candidate, Channel, RuntimeProgress, Version};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-#[cfg(windows)]
-use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Whether this copy was installed by the Windows NSIS setup (and so can
-/// update itself via `/S /UPDATE`). Portable copies and dev builds only report.
+/// Whether this copy is an installed build that can update itself
+/// (Windows NSIS install directory, or `/Applications/Qorral.app` /
+/// `~/Applications/Qorral.app` on macOS). Portable copies and dev builds only report.
 pub fn installed() -> bool {
-    #[cfg(windows)]
-    {
-        let Ok(exe) = std::env::current_exe() else { return false };
-        let Some(dir) = exe.parent() else { return false };
-        if is_installer_dir(dir) {
-            return true;
-        }
-        std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
-            let default = PathBuf::from(local).join("Programs").join("Qorral");
-            dir.to_string_lossy().eq_ignore_ascii_case(&default.to_string_lossy())
-        })
-    }
-    #[cfg(not(windows))]
-    false
-}
-
-#[cfg(windows)]
-fn is_installer_dir(dir: &Path) -> bool {
-    let ini = dir.join(".renner-install.ini");
-    std::fs::read_to_string(&ini).ok().is_some_and(|s| s.lines().any(|l| l.trim().eq_ignore_ascii_case("AppId=Qorral")))
+    qorral_update::is_installed_copy()
 }
 
 /// Where to get `version` for a copy that cannot install it itself.
@@ -97,36 +77,21 @@ pub fn spawn_check(policy: Policy, done: impl FnOnce(Result<Outcome, String>) + 
     });
 }
 
-/// Downloads, SHA-256 verifies, and launches the setup with `/S /UPDATE`.
-/// On `Ok`, the caller should exit promptly so the setup can replace binaries.
+/// Downloads, SHA-256 verifies, and launches the platform update handoff
+/// (Windows NSIS `/S /UPDATE`, or macOS `.app` bundle atomic swap helper).
+/// On `Ok`, the caller should exit promptly so the updater can replace binaries.
 pub fn install(c: &Candidate) -> Result<(), String> {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Err(format!("To update, {}", manual_update(&c.version)))
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if !installed() {
-            return Err(format!("This copy was not installed by the setup; {}", manual_update(&c.version)));
+            return Err(qorral_update::not_installed_message());
         }
         let setup = qorral_update::download_verified(c).map_err(|e| e.to_string())?;
-        let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let dir = std::env::temp_dir().join(format!("qorral-update-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&dir).map_err(|e| format!("could not create the download folder: {e}"))?;
-        let path = dir.join(qorral_update::setup_name(&c.version));
-        std::fs::write(&path, &setup).map_err(|e| format!("could not save the setup: {e}"))?;
-        let on_disk = std::fs::read(&path).map_err(|e| e.to_string())?;
-        if qorral_update::sha256_hex(&on_disk) != qorral_update::sha256_hex(&setup) {
-            return Err("the saved setup changed on disk, so it was not run".into());
-        }
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        std::process::Command::new(&path)
-            .args(["/S", "/UPDATE"])
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()
-            .map_err(|e| format!("could not start the setup: {e}"))?;
+        qorral_update::launch_setup(&setup, &c.version).map_err(|e| e.to_string())?;
         Ok(())
     }
 }

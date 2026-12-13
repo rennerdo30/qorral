@@ -21,7 +21,11 @@ Download the latest release from [GitHub Releases](https://github.com/rennerdo30
   - Automatically downloads and SHA-256 verifies Qorral's QEMU runtime into `%LOCALAPPDATA%\Qorral\qemu`.
   - Checks for updates daily (`Ctrl+Shift+U`, top-bar pill, or `qorral update install`).
 - **Windows (portable):** unpack `qorral-<version>-windows-x64.zip` and run `qorral setup` (add `--add-path` to register the folder on your user `PATH`).
-- **macOS & Linux:** unpack the `.tar.gz` archive, place `qorral` and `qorral-gui` on your `PATH`, and run `qorral setup` to check/install QEMU and hardware acceleration (`HVF` / `KVM`).
+- **macOS (Apple Silicon & Intel):**
+  - Open `qorral-<version>-macos-<arch>.dmg` and drag `Qorral.app` to `Applications`, run `qorral-<version>-macos-<arch>.pkg`, or unpack `qorral-<version>-macos-<arch>.zip`.
+  - `Qorral.app` bundles both `qorral-gui` and the `qorral` CLI (`Qorral.app/Contents/MacOS/qorral`). Installed copies in `/Applications` or `~/Applications` check for updates daily and self-update atomically.
+  - CLI `.tar.gz` archives are also published; run `qorral setup` to install/check QEMU and Hypervisor.framework (`HVF`).
+- **Linux:** unpack the `.tar.gz` archive, place `qorral` and `qorral-gui` on your `PATH`, and run `qorral setup` to check/install QEMU and hardware acceleration (`KVM`).
 
 ## Quick start
 

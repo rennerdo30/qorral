@@ -1,8 +1,14 @@
-//! Update checks and managed QEMU runtime downloads for Qorral.
+//! Update checks, self-update installation, and managed QEMU runtime downloads for Qorral.
 //!
 //! - App updates: GitHub release discovery on `rennerdo30/qorral`, SemVer
-//!   ordering, `stable`/`beta` channels, `SHA256SUMS.txt` verification and
-//!   bounded HTTPS downloads.
+//!   ordering, `stable`/`beta` channels, `SHA256SUMS.txt` verification, bounded
+//!   HTTPS downloads, and self-update handoff:
+//!   - Windows: launches `qorral-<version>-windows-<arch>-setup.exe /S /UPDATE`.
+//!   - macOS: verifies and unpacks `qorral-<version>-macos-<arch>.zip` (or
+//!     `-macos-universal.zip`) with `ditto`, checks `CFBundleIdentifier` and
+//!     `codesign`, and spawns a detached helper that waits for the app to exit,
+//!     atomically swaps `Qorral.app` (with rollback on error) and relaunches it
+//!     via `open`.
 //! - QEMU runtime auto-install: discovers and downloads the verified Windows
 //!   QEMU bundle from `rennerdo30/winq-emu-qemu` releases, checks SHA-256,
 //!   extracts safely into a staging directory, and swaps atomically.
@@ -21,6 +27,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const REPO: &str = "rennerdo30/qorral";
 pub const RELEASE_PAGE: &str = "https://github.com/rennerdo30/qorral/releases";
+pub const PRODUCT: &str = "Qorral";
+pub const BUNDLE_NAME: &str = "Qorral.app";
+pub const BUNDLE_ID: &str = "dev.renner.qorral";
 const API_URL: &str = "https://api.github.com/repos/rennerdo30/qorral/releases?per_page=30";
 const DOWNLOAD_PREFIX: &str = "https://github.com/rennerdo30/qorral/releases/download/";
 
@@ -192,24 +201,85 @@ impl Channel {
     }
 }
 
-/// The Windows NSIS setup asset name for `v` on the current architecture.
+/// Platform/architecture tuple for selecting the right GitHub release asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    WindowsX64,
+    WindowsArm64,
+    MacosArm64,
+    MacosX64,
+    Other,
+}
+
+impl Target {
+    pub fn current() -> Self {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            Self::WindowsArm64
+        }
+        #[cfg(all(windows, not(target_arch = "aarch64")))]
+        {
+            Self::WindowsX64
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Self::MacosArm64
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            Self::MacosX64
+        }
+        #[cfg(not(any(
+            windows,
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "x86_64")
+        )))]
+        {
+            Self::Other
+        }
+    }
+}
+
+/// Preferred release asset name for `target` and version `v`.
+pub fn setup_name_for(v: &Version, target: Target) -> String {
+    match target {
+        Target::WindowsX64 | Target::Other => format!("qorral-{v}-windows-x64-setup.exe"),
+        Target::WindowsArm64 => format!("qorral-{v}-windows-arm64-setup.exe"),
+        Target::MacosArm64 => format!("qorral-{v}-macos-arm64.zip"),
+        Target::MacosX64 => format!("qorral-{v}-macos-x64.zip"),
+    }
+}
+
+/// Acceptable release asset names in preference order for `target`.
+/// On macOS, an architecture-specific zip is preferred with a universal
+/// zip accepted as fallback.
+pub fn setup_names_for(v: &Version, target: Target) -> Vec<String> {
+    match target {
+        Target::MacosArm64 | Target::MacosX64 => {
+            vec![setup_name_for(v, target), format!("qorral-{v}-macos-universal.zip")]
+        }
+        Target::WindowsX64 | Target::WindowsArm64 | Target::Other => vec![setup_name_for(v, target)],
+    }
+}
+
+/// Preferred setup/update asset name for `v` on the current platform.
 pub fn setup_name(v: &Version) -> String {
-    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-    format!("qorral-{v}-windows-{arch}-setup.exe")
+    setup_name_for(v, Target::current())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub version: Version,
+    /// Matched release asset filename listed in `SHA256SUMS.txt`.
+    pub asset_name: String,
     pub setup_url: String,
     pub sums_url: String,
 }
 
-/// The newest release newer than `current` that `channel` offers, from the
-/// GitHub releases list. Drafts, unparseable tags, downgrades and releases
-/// without the setup and checksum assets are skipped; Stable never takes a
-/// prerelease.
-pub fn pick(current: &Version, channel: Channel, body: &[u8]) -> Result<Option<Candidate>, Error> {
+/// Picks the newest eligible release for `target` from GitHub's releases JSON.
+/// Drafts, unparseable tags, downgrades and releases without the platform
+/// package and checksum assets are skipped; Stable never takes a prerelease.
+pub fn pick_for(current: &Version, channel: Channel, body: &[u8], target: Target) -> Result<Option<Candidate>, Error> {
     if body.len() > MAX_METADATA {
         return Err(err("release metadata exceeds 8 MiB"));
     }
@@ -237,12 +307,22 @@ pub fn pick(current: &Version, channel: Channel, body: &[u8]) -> Result<Option<C
                 .filter(|u| u.starts_with(DOWNLOAD_PREFIX))
                 .map(str::to_owned)
         };
-        let (Some(setup_url), Some(sums_url)) = (url(&setup_name(&version)), url(SUMS)) else { continue };
+        let Some(sums_url) = url(SUMS) else { continue };
+        let matched = setup_names_for(&version, target)
+            .into_iter()
+            .find_map(|name| url(&name).map(|setup_url| (name, setup_url)));
+        let Some((asset_name, setup_url)) = matched else { continue };
         if best.as_ref().is_none_or(|b| version > b.version) {
-            best = Some(Candidate { version, setup_url, sums_url });
+            best = Some(Candidate { version, asset_name, setup_url, sums_url });
         }
     }
     Ok(best)
+}
+
+/// The newest release newer than `current` that `channel` offers for the
+/// current platform, from the GitHub releases list.
+pub fn pick(current: &Version, channel: Channel, body: &[u8]) -> Result<Option<Candidate>, Error> {
+    pick_for(current, channel, body, Target::current())
 }
 
 /// The expected SHA-256 (lowercase hex) of `name` in a sha256sum file.
@@ -298,17 +378,377 @@ pub fn check(current: &Version, channel: Channel) -> Result<Option<Candidate>, E
     pick(current, channel, &body)
 }
 
-/// Downloads `SHA256SUMS.txt` and the setup of `c`, and returns the setup
-/// bytes only when they match their published checksum.
+/// Downloads `SHA256SUMS.txt` and the update package of `c`, and returns the
+/// package bytes only when they match their published checksum.
 pub fn download_verified(c: &Candidate) -> Result<Vec<u8>, Error> {
     let sums = fetch(&c.sums_url, 1024 * 1024, |_| {})?;
     let sums = String::from_utf8(sums).map_err(|_| err(format!("{SUMS} is not text")))?;
-    let expected = expected_hash(&sums, &setup_name(&c.version))?;
+    let expected = expected_hash(&sums, &c.asset_name)?;
     let setup = fetch(&c.setup_url, MAX_SETUP, |_| {})?;
     if sha256_hex(&setup) != expected {
-        return Err(err("the downloaded setup does not match its published checksum, so it was not run"));
+        return Err(err("the downloaded update does not match its published checksum, so it was not run"));
     }
     Ok(setup)
+}
+
+/// Where the Windows setup installs Qorral by default: `<LOCALAPPDATA>\Programs\Qorral`.
+pub fn install_dir_in(local_app_data: &Path) -> PathBuf {
+    local_app_data.join("Programs").join(PRODUCT)
+}
+
+/// Whether `exe` sits directly in the Windows setup's install folder under
+/// `local_app_data` (compared case-insensitively, as Windows paths are).
+pub fn is_windows_installed_at(exe: &Path, local_app_data: &Path) -> bool {
+    let dir = install_dir_in(local_app_data);
+    exe.parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+}
+
+/// Returns the enclosing `Qorral.app` bundle path when `exe` is installed in
+/// `/Applications/Qorral.app` or `<home>/Applications/Qorral.app`.
+/// Accepts both `qorral-gui` and `qorral` inside `Contents/MacOS/`.
+/// Refuses App Translocation paths and mounted `/Volumes` disk images.
+pub fn macos_bundle_at(exe: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let s = exe.to_string_lossy();
+    if s.contains("/AppTranslocation/") || s.starts_with("/Volumes/") {
+        return None;
+    }
+    let name = exe.file_name().and_then(|n| n.to_str())?;
+    if name != "qorral-gui" && name != "qorral" {
+        return None;
+    }
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if bundle.file_name().and_then(|n| n.to_str()) != Some(BUNDLE_NAME) {
+        return None;
+    }
+    let parent = bundle.parent()?;
+    let in_system_apps = parent == Path::new("/Applications");
+    let in_user_apps = home.is_some_and(|h| parent == h.join("Applications"));
+    (in_system_apps || in_user_apps).then(|| bundle.to_path_buf())
+}
+
+#[cfg(windows)]
+fn is_installer_dir(dir: &Path) -> bool {
+    let ini = dir.join(".renner-install.ini");
+    std::fs::read_to_string(&ini).ok().is_some_and(|s| s.lines().any(|l| l.trim().eq_ignore_ascii_case("AppId=Qorral")))
+}
+
+/// Whether the running executable is an installed copy that can update itself
+/// (Windows NSIS install directory, or `/Applications/Qorral.app` /
+/// `~/Applications/Qorral.app` on macOS).
+pub fn is_installed_copy() -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        if exe.parent().is_some_and(is_installer_dir) {
+            return true;
+        }
+        std::env::var_os("LOCALAPPDATA").is_some_and(|local| is_windows_installed_at(&exe, Path::new(&local)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let exe = exe.canonicalize().unwrap_or(exe);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        macos_bundle_at(&exe, home.as_deref()).is_some()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// User-facing guidance when `is_installed_copy()` is false.
+pub fn not_installed_message() -> String {
+    #[cfg(windows)]
+    {
+        format!("This copy was not installed by the setup; new versions are on {RELEASE_PAGE}")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        format!("Move {BUNDLE_NAME} into Applications to enable in-app updates; new versions are on {RELEASE_PAGE}")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        format!("Automatic updates are not available on this platform; new versions are on {RELEASE_PAGE}")
+    }
+}
+
+/// Installs the verified update payload for `version` and starts the detached
+/// handoff process. On `Ok`, the caller should exit promptly so the updater can
+/// replace the installed app and relaunch.
+pub fn launch_setup(setup: &[u8], version: &Version) -> Result<PathBuf, Error> {
+    #[cfg(windows)]
+    {
+        if !is_installed_copy() {
+            return Err(err(format!(
+                "This copy was not installed by the setup; get {PRODUCT} {version} from {RELEASE_PAGE}"
+            )));
+        }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("qorral-update-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| err(format!("could not create the download folder: {e}")))?;
+        let path = dir.join(setup_name(version));
+        std::fs::write(&path, setup).map_err(|e| err(format!("could not save the setup: {e}")))?;
+        let on_disk = std::fs::read(&path).map_err(|e| err(e.to_string()))?;
+        if sha256_hex(&on_disk) != sha256_hex(setup) {
+            return Err(err("the saved setup changed on disk, so it was not run"));
+        }
+        spawn_detached(&path, &["/S", "/UPDATE"]).map_err(|e| err(format!("could not start the setup: {e}")))?;
+        Ok(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            return Err(err("could not locate the running app bundle"));
+        };
+        let exe = exe.canonicalize().unwrap_or(exe);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let Some(target_app) = macos_bundle_at(&exe, home.as_deref()) else {
+            return Err(err(format!(
+                "Move {BUNDLE_NAME} into Applications to update automatically, or download {PRODUCT} {version} from {RELEASE_PAGE}"
+            )));
+        };
+        let relaunch = exe.file_name().and_then(|n| n.to_str()) == Some("qorral-gui");
+        macos::launch_bundle_update(setup, version, &target_app, BUNDLE_NAME, BUNDLE_ID, std::process::id(), relaunch)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = setup;
+        Err(err(format!("Download {PRODUCT} {version} from {RELEASE_PAGE}")))
+    }
+}
+
+#[cfg(windows)]
+fn spawn_detached(exe: &Path, args: &[&str]) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    std::process::Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{Error, Version, err, sha256_hex};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const APPLY_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+
+OLD_PID="$1"
+TARGET_APP="$2"
+STAGED_APP="$3"
+STAGE_ROOT="$4"
+RELAUNCH="$5"
+
+cleanup_stage() {
+    rm -rf "$STAGE_ROOT" 2>/dev/null || true
+}
+
+# Wait up to 30 seconds for the running app process to exit.
+i=0
+while [ "$i" -lt 150 ]; do
+    if ! kill -0 "$OLD_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done
+if kill -0 "$OLD_PID" 2>/dev/null; then
+    cleanup_stage
+    exit 2
+fi
+
+PARENT="$(dirname "$TARGET_APP")"
+BASE="$(basename "$TARGET_APP")"
+NEW_APP="$PARENT/.${BASE}.new.$$"
+BACKUP_APP="$PARENT/.${BASE}.backup.$$"
+
+rm -rf "$NEW_APP" "$BACKUP_APP" 2>/dev/null || true
+/usr/bin/xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
+
+# Copy onto the same filesystem as TARGET_APP so mv is atomic.
+if ! /usr/bin/ditto "$STAGED_APP" "$NEW_APP"; then
+    rm -rf "$NEW_APP" 2>/dev/null || true
+    cleanup_stage
+    exit 3
+fi
+
+if [ -e "$TARGET_APP" ]; then
+    if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+        rm -rf "$NEW_APP" 2>/dev/null || true
+        cleanup_stage
+        exit 4
+    fi
+fi
+
+if ! mv "$NEW_APP" "$TARGET_APP"; then
+    if [ -e "$BACKUP_APP" ]; then
+        mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+    fi
+    rm -rf "$NEW_APP" 2>/dev/null || true
+    cleanup_stage
+    exit 5
+fi
+
+rm -rf "$BACKUP_APP" 2>/dev/null || true
+cleanup_stage
+
+if [ "$RELAUNCH" = "1" ]; then
+    /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
+fi
+"#;
+
+    /// Verifies that `parent` can accept a staged bundle alongside `target_app`
+    /// before closing the running application.
+    fn check_writable(target_app: &Path) -> Result<(), Error> {
+        let parent = target_app.parent().ok_or_else(|| err("invalid app bundle location"))?;
+        let probe = parent.join(format!(".qorral-update-probe-{}", std::process::id()));
+        match std::fs::File::create(&probe) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                Ok(())
+            }
+            Err(e) => Err(err(format!(
+                "Cannot write to {}: {e}. Move the app into ~/Applications or update manually.",
+                parent.display()
+            ))),
+        }
+    }
+
+    pub fn launch_bundle_update(
+        zip_bytes: &[u8],
+        version: &Version,
+        target_app: &Path,
+        bundle_name: &str,
+        bundle_id: &str,
+        wait_pid: u32,
+        relaunch: bool,
+    ) -> Result<PathBuf, Error> {
+        check_writable(target_app)?;
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let stage_root = std::env::temp_dir().join(format!("qorral-update-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&stage_root).map_err(|e| err(format!("could not create the download folder: {e}")))?;
+        let _ = std::fs::set_permissions(&stage_root, std::fs::Permissions::from_mode(0o700));
+
+        let cleanup_err = |e: Error| -> Error {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            e
+        };
+
+        let zip_path = stage_root.join(format!("qorral-{version}-update.zip"));
+        std::fs::write(&zip_path, zip_bytes)
+            .map_err(|e| cleanup_err(err(format!("could not save the update archive: {e}"))))?;
+        let on_disk = std::fs::read(&zip_path).map_err(|e| cleanup_err(err(e.to_string())))?;
+        if sha256_hex(&on_disk) != sha256_hex(zip_bytes) {
+            return Err(cleanup_err(err("the saved update archive changed on disk, so it was not run")));
+        }
+
+        let extract_dir = stage_root.join("extract");
+        std::fs::create_dir(&extract_dir)
+            .map_err(|e| cleanup_err(err(format!("could not create extraction folder: {e}"))))?;
+        let ditto = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(&zip_path)
+            .arg(&extract_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| cleanup_err(err(format!("could not run ditto: {e}"))))?;
+        if !ditto.status.success() {
+            return Err(cleanup_err(err(format!("could not unpack update archive (ditto {})", ditto.status))));
+        }
+
+        let staged_app = extract_dir.join(bundle_name);
+        let meta = std::fs::symlink_metadata(&staged_app)
+            .map_err(|_| cleanup_err(err(format!("update archive did not contain {bundle_name}"))))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(cleanup_err(err(format!("update archive entry {bundle_name} is not a valid app bundle"))));
+        }
+
+        let staged_gui = staged_app.join("Contents/MacOS/qorral-gui");
+        if !staged_gui.is_file() {
+            return Err(cleanup_err(err("update bundle is missing executable qorral-gui")));
+        }
+        let staged_cli = staged_app.join("Contents/MacOS/qorral");
+        if !staged_cli.is_file() {
+            return Err(cleanup_err(err("update bundle is missing executable qorral")));
+        }
+        let plist = staged_app.join("Contents/Info.plist");
+        if !plist.is_file() {
+            return Err(cleanup_err(err("update bundle is missing Info.plist")));
+        }
+
+        if !bundle_id.is_empty() {
+            let out = Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", "Print :CFBundleIdentifier"])
+                .arg(&plist)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|e| cleanup_err(err(format!("could not inspect Info.plist: {e}"))))?;
+            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !out.status.success() || got != bundle_id {
+                return Err(cleanup_err(err(format!(
+                    "update bundle identifier {got:?} does not match expected {bundle_id:?}"
+                ))));
+            }
+        }
+
+        let verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--deep"])
+            .arg(&staged_app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| cleanup_err(err(format!("could not run codesign: {e}"))))?;
+        if !verify.success() {
+            return Err(cleanup_err(err("downloaded app bundle failed code signature verification")));
+        }
+
+        let script_path = stage_root.join("apply-update.sh");
+        std::fs::write(&script_path, APPLY_SCRIPT)
+            .map_err(|e| cleanup_err(err(format!("could not write updater helper: {e}"))))?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| cleanup_err(err(format!("could not set helper permissions: {e}"))))?;
+
+        Command::new("/bin/sh")
+            .arg(&script_path)
+            .arg(wait_pid.to_string())
+            .arg(target_app)
+            .arg(&staged_app)
+            .arg(&stage_root)
+            .arg(if relaunch { "1" } else { "0" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| cleanup_err(err(format!("could not start updater helper: {e}"))))?;
+
+        Ok(zip_path)
+    }
 }
 
 // ---------- Managed QEMU Runtime Auto-Installer ----------
@@ -664,18 +1104,70 @@ mod tests {
         assert_eq!(Channel::from_setting(Some("prerelease"), &v("0.1.0")), Channel::Beta);
     }
 
+    fn release_with(tag: &str, pre: bool, draft: bool, setups: &[String]) -> String {
+        let mut a: Vec<String> = setups
+            .iter()
+            .map(|n| format!(r#"{{"name":"{n}","browser_download_url":"{DOWNLOAD_PREFIX}{tag}/{n}"}}"#))
+            .collect();
+        if !setups.is_empty() {
+            a.push(format!(r#"{{"name":"{SUMS}","browser_download_url":"{DOWNLOAD_PREFIX}{tag}/{SUMS}"}}"#));
+        }
+        let a = a.join(",");
+        format!(r#"{{"tag_name":"{tag}","prerelease":{pre},"draft":{draft},"assets":[{a}]}}"#)
+    }
+
     fn release(tag: &str, pre: bool, draft: bool, assets: bool) -> String {
         let ver = tag.trim_start_matches('v');
-        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-        let setup = format!("qorral-{ver}-windows-{arch}-setup.exe");
-        let a = if assets {
-            format!(
-                r#"[{{"name":"{setup}","browser_download_url":"{DOWNLOAD_PREFIX}{tag}/{setup}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"{DOWNLOAD_PREFIX}{tag}/SHA256SUMS.txt"}}]"#
-            )
+        let setups = if assets {
+            let name = match Target::current() {
+                Target::WindowsX64 | Target::Other => format!("qorral-{ver}-windows-x64-setup.exe"),
+                Target::WindowsArm64 => format!("qorral-{ver}-windows-arm64-setup.exe"),
+                Target::MacosArm64 => format!("qorral-{ver}-macos-arm64.zip"),
+                Target::MacosX64 => format!("qorral-{ver}-macos-x64.zip"),
+            };
+            vec![name]
         } else {
-            "[]".into()
+            Vec::new()
         };
-        format!(r#"{{"tag_name":"{tag}","prerelease":{pre},"draft":{draft},"assets":{a}}}"#)
+        release_with(tag, pre, draft, &setups)
+    }
+
+    #[test]
+    fn setup_asset_names_for_windows_and_macos() {
+        let ver = v("0.2.0-beta.1");
+        assert_eq!(setup_name_for(&ver, Target::WindowsX64), "qorral-0.2.0-beta.1-windows-x64-setup.exe");
+        assert_eq!(setup_name_for(&ver, Target::WindowsArm64), "qorral-0.2.0-beta.1-windows-arm64-setup.exe");
+        assert_eq!(setup_name_for(&ver, Target::MacosArm64), "qorral-0.2.0-beta.1-macos-arm64.zip");
+        assert_eq!(setup_name_for(&ver, Target::MacosX64), "qorral-0.2.0-beta.1-macos-x64.zip");
+
+        let cur = v("0.1.0-beta.1");
+        let body = format!(
+            "[{}]",
+            release_with(
+                "v0.2.0",
+                false,
+                false,
+                &[
+                    "qorral-0.2.0-windows-x64-setup.exe".into(),
+                    "qorral-0.2.0-macos-arm64.zip".into(),
+                    "qorral-0.2.0-macos-universal.zip".into(),
+                ],
+            )
+        );
+        let win = pick_for(&cur, Channel::Beta, body.as_bytes(), Target::WindowsX64).unwrap().unwrap();
+        assert_eq!(win.asset_name, "qorral-0.2.0-windows-x64-setup.exe");
+
+        let arm = pick_for(&cur, Channel::Beta, body.as_bytes(), Target::MacosArm64).unwrap().unwrap();
+        assert_eq!(
+            arm.asset_name, "qorral-0.2.0-macos-arm64.zip",
+            "macOS arm64 prefers arch-specific zip over universal"
+        );
+
+        let x64 = pick_for(&cur, Channel::Beta, body.as_bytes(), Target::MacosX64).unwrap().unwrap();
+        assert_eq!(
+            x64.asset_name, "qorral-0.2.0-macos-universal.zip",
+            "macOS x64 falls back to universal zip when x64 zip is absent"
+        );
     }
 
     #[test]
@@ -721,12 +1213,172 @@ mod tests {
     #[test]
     fn checksum_file() {
         let h = "a".repeat(64);
-        let sums = format!("{h}  qorral-1.0.0-windows-x64-setup.exe\r\n{}  other.zip\n", "b".repeat(64));
+        let m = "c".repeat(64);
+        let sums = format!(
+            "{h}  qorral-1.0.0-windows-x64-setup.exe\r\n{m}  qorral-1.0.0-macos-arm64.zip\n{}  other.zip\n",
+            "b".repeat(64)
+        );
         assert_eq!(expected_hash(&sums, "qorral-1.0.0-windows-x64-setup.exe").unwrap(), h);
+        assert_eq!(expected_hash(&sums, "qorral-1.0.0-macos-arm64.zip").unwrap(), m);
         assert!(expected_hash(&sums, "missing.exe").is_err());
         assert!(expected_hash(&format!("{h}  x\n{h}  x\n"), "x").is_err());
         assert!(expected_hash("short  x", "x").is_err());
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn installed_copy_paths_windows_and_macos() {
+        let local = Path::new(r"C:\Users\u\AppData\Local");
+        let dir = local.join("Programs").join("Qorral");
+        assert!(is_windows_installed_at(&dir.join("qorral-gui.exe"), local));
+        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase()).join("qorral.exe");
+        assert!(is_windows_installed_at(&upper, local));
+        assert!(!is_windows_installed_at(Path::new(r"C:\tools\qorral.exe"), local));
+
+        let home = Path::new("/Users/alice");
+        assert_eq!(
+            macos_bundle_at(Path::new("/Applications/Qorral.app/Contents/MacOS/qorral-gui"), Some(home)),
+            Some(PathBuf::from("/Applications/Qorral.app"))
+        );
+        assert_eq!(
+            macos_bundle_at(Path::new("/Applications/Qorral.app/Contents/MacOS/qorral"), Some(home)),
+            Some(PathBuf::from("/Applications/Qorral.app"))
+        );
+        assert_eq!(
+            macos_bundle_at(Path::new("/Users/alice/Applications/Qorral.app/Contents/MacOS/qorral-gui"), Some(home)),
+            Some(PathBuf::from("/Users/alice/Applications/Qorral.app"))
+        );
+        for non_installed in [
+            "/Users/alice/Downloads/Qorral.app/Contents/MacOS/qorral-gui",
+            "/Volumes/Qorral 0.1.0/Qorral.app/Contents/MacOS/qorral-gui",
+            "/private/var/folders/xx/AppTranslocation/1234/d/Qorral.app/Contents/MacOS/qorral-gui",
+            "/Users/alice/Development/qorral/target/release/qorral-gui",
+            "/Applications/Other.app/Contents/MacOS/qorral-gui",
+            "/Applications/Qorral.app/Contents/MacOS/other",
+        ] {
+            assert_eq!(
+                macos_bundle_at(Path::new(non_installed), Some(home)),
+                None,
+                "{non_installed} must not be treated as an installed bundle"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bundle_self_update_swaps_atomically_after_process_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("qorral-update-macos-swap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("Applications");
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let make_app = |dest: &Path, marker: &str, bundle_id: &str| {
+            let macos_dir = dest.join("Contents/MacOS");
+            std::fs::create_dir_all(&macos_dir).unwrap();
+            for bin in ["qorral-gui", "qorral"] {
+                let exe = macos_dir.join(bin);
+                std::fs::write(&exe, format!("#!/bin/sh\necho {bin} {marker}\n")).unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(
+                dest.join("Contents/Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>qorral-gui</string>
+<key>CFBundleIdentifier</key><string>{bundle_id}</string>
+<key>CFBundleName</key><string>Qorral</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>{marker}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(macos_dir.join("qorral"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(dest)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+
+        let target_app = apps.join("Qorral.app");
+        make_app(&target_app, "1.0.0", BUNDLE_ID);
+
+        let new_app = src_dir.join("Qorral.app");
+        make_app(&new_app, "2.0.0", BUNDLE_ID);
+
+        let zip_path = root.join("qorral-2.0.0-macos-arm64.zip");
+        assert!(
+            Command::new("/usr/bin/ditto")
+                .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+                .arg(&new_app)
+                .arg(&zip_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let zip_bytes = std::fs::read(&zip_path).unwrap();
+
+        // Wrong bundle ID must be rejected before swapping anything.
+        assert!(
+            macos::launch_bundle_update(
+                &zip_bytes,
+                &v("2.0.0"),
+                &target_app,
+                BUNDLE_NAME,
+                "dev.renner.other",
+                std::process::id(),
+                false,
+            )
+            .is_err()
+        );
+
+        // Spawn a short-lived dummy process that exits after 0.3s, simulating Qorral closing.
+        let mut child = Command::new("/bin/sleep").arg("0.3").spawn().unwrap();
+        let pid = child.id();
+        macos::launch_bundle_update(&zip_bytes, &v("2.0.0"), &target_app, BUNDLE_NAME, BUNDLE_ID, pid, false).unwrap();
+        let _ = child.wait();
+
+        // Poll up to 5s for the detached swap helper to finish replacing the bundle.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut swapped = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(target_app.join("Contents/MacOS/qorral-gui"))
+                && text.contains("2.0.0")
+            {
+                swapped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(swapped, "macOS updater helper did not replace Qorral.app");
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--deep"])
+                .arg(&target_app)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

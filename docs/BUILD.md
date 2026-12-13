@@ -6,6 +6,7 @@ cargo run -p qorral --bin qorral -- list                            # the CLI
 cargo run -p qorral --bin qorral-gui -- --snapshot out.png --demo   # offscreen render
 QORRAL_TRACE=1 cargo run --release -p qorral --bin qorral-gui       # startup and present marks
 scripts/package.bat -FetchNsis                                      # build Windows setup + zip
+python3 scripts/package-macos.py                                    # build macOS .app, .zip, .dmg, .pkg
 ```
 
 ## Layout
